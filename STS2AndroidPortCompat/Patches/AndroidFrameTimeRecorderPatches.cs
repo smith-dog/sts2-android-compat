@@ -53,6 +53,30 @@ public static class AndroidFrameTimeRecorderPatches
     private static int _windowStall;
     private static double _worstMs;
 
+    // RenderingServer's per-frame render timings are reported in **milliseconds** and describe the
+    // frame that just completed, so each is sampled every frame and mean/maxed over the window; a
+    // single read at flush time says nothing about the 600 frames it summarizes. `setup_cpu` needs no
+    // setup, but the measured cpu/gpu render times require viewport render-time measurement, which
+    // costs GPU timestamp queries - hence keyed (`preload_diag_gpu_time`, read once at start like
+    // every other gate). A gpu_time round therefore carries that overhead in its absolute ms; the
+    // act-vs-act comparison inside one round stays valid because the overhead is constant.
+    private static bool _gpuTimeEnabled;
+    private static bool _measureRequested;
+    private static SceneTree _tree;
+    private static Rid _measureViewport;
+
+    private static double _windowSetupSum;
+    private static double _windowSetupMax;
+    private static double _windowRenderCpuSum;
+    private static double _windowRenderCpuMax;
+    private static double _windowGpuSum;
+    private static double _windowGpuMax;
+    private static int _windowMetricSamples;
+
+    // Kept for spike attribution: a stall needs the timing of the frame that stalled, not the window.
+    private static double _lastSetupMs = -1.0;
+    private static double _lastGpuMs = -1.0;
+
     public static void Apply(Harmony harmony)
     {
         PatchHelper.Patch(harmony, typeof(NGame), "_Ready",
@@ -76,9 +100,11 @@ public static class AndroidFrameTimeRecorderPatches
             _frameCallable = Callable.From(SampleFrame);
             tree.Connect(SceneTree.SignalName.ProcessFrame, _frameCallable);
             _started = true;
+            _tree = tree;
             _snapshotsEnabled = AndroidSettingsBridge.GetBool("preload_diag_snapshots", true);
+            _gpuTimeEnabled = AndroidSettingsBridge.GetBool("preload_diag_gpu_time", true);
             MemoryProfiler.SetBaseline();
-            PatchHelper.Log($"[FrameDiag] recorder started: first window={FirstWindowFrames} frames then {WindowFrames} frames, slow>{SlowMilliseconds}ms, stall>{StallMilliseconds}ms, snapshots={(_snapshotsEnabled ? "on" : "off")}.");
+            PatchHelper.Log($"[FrameDiag] recorder started: first window={FirstWindowFrames} frames then {WindowFrames} frames, slow>{SlowMilliseconds}ms, stall>{StallMilliseconds}ms, snapshots={(_snapshotsEnabled ? "on" : "off")}, gpu_time={(_gpuTimeEnabled ? "on" : "off")}.");
         }
         catch (Exception exception)
         {
@@ -117,21 +143,21 @@ public static class AndroidFrameTimeRecorderPatches
             while (bucket < BucketEdges.Length && ms > BucketEdges[bucket])
                 bucket++;
             Buckets[bucket]++;
+            SampleRenderMetrics();
+
             if (ms > SlowMilliseconds)
                 _windowSlow++;
             if (ms > StallMilliseconds)
             {
                 _windowStall++;
                 ulong nowMs = Time.GetTicksMsec();
-                // Spike attribution: high frame_setup = CPU scene prep (Spine/nodes);
-                // low setup with a long frame = GPU submit/fill wait. Draw call and
-                // primitive counts distinguish geometry-heavy from fill-heavy frames.
-                long setupUsec = 0;
+                // Spike attribution: setup_cpu/render_cpu close to the frame interval = CPU scene prep
+                // (Spine/nodes); a long frame with small cpu times and a large gpu = fill/submit wait.
+                // draws vs prims separate geometry-heavy from fill-heavy frames.
                 int drawCalls = -1;
                 long primitives = -1;
                 try
                 {
-                    setupUsec = (long)RenderingServer.Singleton.Get("get_frame_setup_time_cpu");
                     drawCalls = Performance.GetMonitor(Performance.Monitor.RenderTotalDrawCallsInFrame).ToString().Length > 0
                         ? (int)Performance.GetMonitor(Performance.Monitor.RenderTotalDrawCallsInFrame)
                         : -1;
@@ -141,7 +167,7 @@ public static class AndroidFrameTimeRecorderPatches
                 {
                     // Metric unavailability must not break the recorder; keep raw timing only.
                 }
-                PatchHelper.Log($"[FrameDiag] stall t={nowMs} ms={ms:F1} frame={_frames:N0} phase={CurrentPhase()} setup={setupUsec / 1000.0:F1}ms draws={drawCalls:N0} prims={primitives:N0} gc0={System.GC.CollectionCount(0)} gc1={System.GC.CollectionCount(1)} gc2={System.GC.CollectionCount(2)}.");
+                PatchHelper.Log($"[FrameDiag] stall t={nowMs} ms={ms:F1} frame={_frames:N0} phase={CurrentPhase()} setup_cpu={FormatMs(_lastSetupMs)} gpu={FormatMs(_lastGpuMs)} draws={drawCalls:N0} prims={primitives:N0} gc0={System.GC.CollectionCount(0)} gc1={System.GC.CollectionCount(1)} gc2={System.GC.CollectionCount(2)}.");
                 if (_snapshotsEnabled && ms > SnapshotMilliseconds && (_lastSnapshotMs == 0UL || nowMs - _lastSnapshotMs >= SnapshotThrottleMs))
                 {
                     _lastSnapshotMs = nowMs;
@@ -169,7 +195,10 @@ public static class AndroidFrameTimeRecorderPatches
         PatchHelper.Log($"[FrameDiag] window t={Time.GetTicksMsec()} frames={_windowFrames:N0} avg={average:F2}ms max={_windowMaxMs:F1}ms " +
             $">slow={_windowSlow:N0} >stall={_windowStall:N0} session_worst={_worstMs:F1}ms phase={CurrentPhase()} " +
             $"gc0={System.GC.CollectionCount(0)} gc1={System.GC.CollectionCount(1)} gc2={System.GC.CollectionCount(2)} " +
-            $"setup={RenderingServer.Singleton.Get("get_frame_setup_time_cpu")}us " +
+            $"setup_cpu={MsOrNA(_windowSetupSum, _windowMetricSamples)}ms/{FormatMs(_windowSetupMax)} " +
+            $"render_cpu={MsOrNA(_windowRenderCpuSum, _windowMetricSamples)}ms/{FormatMs(_windowRenderCpuMax)} " +
+            $"gpu={MsOrNA(_windowGpuSum, _windowMetricSamples)}ms/{FormatMs(_windowGpuMax)} " +
+            $"metrics={_windowMetricSamples:N0}/{_windowFrames:N0} " +
             $"draws={Performance.GetMonitor(Performance.Monitor.RenderTotalDrawCallsInFrame):N0} prims={Performance.GetMonitor(Performance.Monitor.RenderTotalPrimitivesInFrame):N0} " +
             $"buckets[<=8]={Buckets[0]:N0}[<=12]={Buckets[1]:N0}[<=16]={Buckets[2]:N0}[<=20]={Buckets[3]:N0}" +
             $"[<=25]={Buckets[4]:N0}[<=33]={Buckets[5]:N0}[<=50]={Buckets[6]:N0}[<=100]={Buckets[7]:N0}[>100]={Buckets[8]:N0}.");
@@ -182,7 +211,99 @@ public static class AndroidFrameTimeRecorderPatches
         _windowMaxMs = 0.0;
         _windowSlow = 0;
         _windowStall = 0;
+        _windowSetupSum = 0.0;
+        _windowSetupMax = 0.0;
+        _windowRenderCpuSum = 0.0;
+        _windowRenderCpuMax = 0.0;
+        _windowGpuSum = 0.0;
+        _windowGpuMax = 0.0;
+        _windowMetricSamples = 0;
         Array.Clear(Buckets, 0, Buckets.Length);
+    }
+
+    // One native call set per frame, no allocation: a per-frame lambda around each read would allocate
+    // a closure every frame and pollute the allocation behaviour this recorder is meant to observe.
+    private static void SampleRenderMetrics()
+    {
+        EnsureMeasurement();
+
+        double setupMs = -1.0;
+        double renderCpuMs = -1.0;
+        double gpuMs = -1.0;
+        try
+        {
+            setupMs = RenderingServer.Singleton.GetFrameSetupTimeCpu();
+            if (_measureViewport.Id != 0UL)
+            {
+                renderCpuMs = RenderingServer.Singleton.ViewportGetMeasuredRenderTimeCpu(_measureViewport);
+                gpuMs = RenderingServer.Singleton.ViewportGetMeasuredRenderTimeGpu(_measureViewport);
+            }
+        }
+        catch
+        {
+            // A missing metric must degrade to n/a, never break the recorder.
+        }
+
+        _lastSetupMs = setupMs;
+        _lastGpuMs = gpuMs;
+        if (setupMs < 0.0)
+            return;
+
+        _windowMetricSamples++;
+        _windowSetupSum += setupMs;
+        if (setupMs > _windowSetupMax)
+            _windowSetupMax = setupMs;
+        if (renderCpuMs >= 0.0)
+        {
+            _windowRenderCpuSum += renderCpuMs;
+            if (renderCpuMs > _windowRenderCpuMax)
+                _windowRenderCpuMax = renderCpuMs;
+        }
+        if (gpuMs >= 0.0)
+        {
+            _windowGpuSum += gpuMs;
+            if (gpuMs > _windowGpuMax)
+                _windowGpuMax = gpuMs;
+        }
+    }
+
+    // GPU timestamp queries cost frame time, so measurement is opt-in and enabled once, on the first
+    // sampled frame, from a context that is guaranteed to be inside the loop. The log line is the
+    // proof the arm is armed - without it a n/a gpu column could be read as "no GPU".
+    private static void EnsureMeasurement()
+    {
+        if (_measureRequested || !_gpuTimeEnabled)
+            return;
+        _measureRequested = true;
+        try
+        {
+            Window window = _tree?.Root;
+            if (window == null)
+            {
+                PatchHelper.Log("[FrameDiag] gpu_time unavailable: no root window yet.");
+                return;
+            }
+            _measureViewport = window.GetViewportRid();
+            RenderingServer.Singleton.ViewportSetMeasureRenderTime(_measureViewport, true);
+            PatchHelper.Log($"[FrameDiag] gpu_time enabled viewport={_measureViewport.Id} (absolute ms now include GPU timestamp-query overhead; compare within a round, not across builds)");
+        }
+        catch (Exception exception)
+        {
+            _measureViewport = default;
+            PatchHelper.Log($"[FrameDiag] gpu_time enable failed: {exception.GetType().Name} {exception.Message}");
+        }
+    }
+
+    // "n/a" has to stay distinguishable from a real 0.00ms: a silent zero would read as "no cost"
+    // rather than "no data".
+    private static string FormatMs(double ms)
+    {
+        return ms < 0.0 ? "n/a" : $"{ms:F2}ms";
+    }
+
+    private static string MsOrNA(double sum, int samples)
+    {
+        return samples <= 0 ? "n/a" : $"{sum / samples:F2}";
     }
 
     // One read per window (never per frame): which room the run is sitting in, so a slow window can be

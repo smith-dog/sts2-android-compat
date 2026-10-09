@@ -48,6 +48,8 @@ public static class RunScopedPreloadPatches
     private static int _runReports;
     private static readonly Dictionary<string, string[]> ActExtrasCache = new Dictionary<string, string[]>(StringComparer.Ordinal);
     private static readonly Dictionary<string, string[]> RunExtrasCache = new Dictionary<string, string[]>(StringComparer.Ordinal);
+    private static string _previousActKey = "";
+    private static string[] _previousActExtras = Array.Empty<string>();
 
     public static bool IsScopedMode()
     {
@@ -119,22 +121,46 @@ public static class RunScopedPreloadPatches
         try
         {
             string key = Name(__instance);
+            bool newAct = !string.Equals(key, _previousActKey, StringComparison.Ordinal);
             string[] extras;
             bool cacheHit = ActExtrasCache.TryGetValue(key, out extras) && extras != null;
             if (!cacheHit)
                 extras = CacheActExtras(key, __instance);
 
+            // The extras live inside AssetSets.Act, which the game counts as "needed", so this unit
+            // never pins them; a non-zero release count comes from the learned-warm list having
+            // pinned them during play. Releasing a pin only re-admits the asset to the game's own
+            // unload sweep - we never call Unload ourselves (PreloadManager.cs:177).
+            int released = 0;
+            if (newAct && _previousActExtras.Length > 0)
+            {
+                if (IsUnpinPreviousEnabled())
+                    released = LifecycleAndPerformancePatches.ReleaseProtectedPaths(_previousActExtras);
+                else
+                    PatchHelper.Log($"{Tag} S2 act-swap suppressed by preload_act_unpin_previous=false: previous={_previousActKey} candidates={_previousActExtras.Length:N0}");
+            }
+
             var merged = new HashSet<string>(__result, StringComparer.Ordinal);
             int before = merged.Count;
             foreach (string path in extras)
                 merged.Add(path);
-            PatchHelper.Log($"{Tag} S1 act-enrich: act={key} game_paths={before:N0} scoped_added={merged.Count - before:N0} scoped_total={merged.Count:N0} cache={(cacheHit ? "hit" : "built")} elapsed={timer.ElapsedMilliseconds}ms {MemoryLine()}");
+            if (newAct)
+            {
+                _previousActKey = key;
+                _previousActExtras = extras;
+            }
+            PatchHelper.Log($"{Tag} S2 act-enrich: act={key} new_act={newAct} game_paths={before:N0} scoped_added={merged.Count - before:N0} scoped_total={merged.Count:N0} cache={(cacheHit ? "hit" : "built")} unpin_previous={IsUnpinPreviousEnabled()} released_pins={released:N0} protected_total={LifecycleAndPerformancePatches.ProtectedWarmAssetPathCount:N0} elapsed={timer.ElapsedMilliseconds}ms {MemoryLine()}");
             __result = merged;
         }
         catch (Exception exception)
         {
-            PatchHelper.Log($"{Tag} S1 act-enrich failed: {exception.GetType().Name}: {exception.Message}");
+            PatchHelper.Log($"{Tag} S2 act-enrich failed: {exception.GetType().Name}: {exception.Message}");
         }
+    }
+
+    private static bool IsUnpinPreviousEnabled()
+    {
+        return AndroidSettingsBridge.GetBool("preload_act_unpin_previous", true);
     }
 
     private static string[] CacheRunExtras(string key, CharacterModel[] characters)

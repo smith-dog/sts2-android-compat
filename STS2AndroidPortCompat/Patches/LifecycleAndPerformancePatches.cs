@@ -938,6 +938,34 @@ public static class LifecycleAndPerformancePatches
         return AndroidRuntimePinnedAssetPaths;
     }
 
+    // Scoped mode drops the previous act's assets from the protection list so the game's own sweep
+    // (PreloadManager.cs:177 unloads loadedCache.Except(needed)) can reclaim them on act change.
+    // Releasing a pin is not releasing live references; we still never call Unload ourselves.
+    internal static int ProtectedWarmAssetPathCount
+    {
+        get
+        {
+            lock (ProtectedWarmCacheLock)
+                return ProtectedWarmAssetPaths.Count;
+        }
+    }
+
+    internal static int ReleaseProtectedPaths(IEnumerable<string> paths)
+    {
+        if (paths == null)
+            return 0;
+        int removed = 0;
+        lock (ProtectedWarmCacheLock)
+        {
+            foreach (string path in paths)
+            {
+                if (!string.IsNullOrWhiteSpace(path) && ProtectedWarmAssetPaths.Remove(path))
+                    removed++;
+            }
+        }
+        return removed;
+    }
+
     private static void TryCallNativePinAssets(string[] pathList)
     {
         try

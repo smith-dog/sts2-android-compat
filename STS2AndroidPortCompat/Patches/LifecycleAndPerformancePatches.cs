@@ -31,6 +31,9 @@ public static class LifecycleAndPerformancePatches
     private static readonly HashSet<string> LearnedWarmAssetPaths = new HashSet<string>(StringComparer.Ordinal);
     private static readonly object ProtectedWarmCacheLock = new object();
     private static readonly HashSet<string> ProtectedWarmAssetPaths = new HashSet<string>(StringComparer.Ordinal);
+    private static int _monstersVisited;
+    private static int _monstersFallenBack;
+    private static int _monsterListFailures;
     private static readonly string[] AndroidRuntimePinnedAssetPaths =
     {
         "res://images/packed/combat_ui/end_turn_button.png",
@@ -498,6 +501,7 @@ public static class LifecycleAndPerformancePatches
             AddAssetSet(result, "GameplayStaticHotspots", GetStaticGameplayWarmPaths);
             AddAssetSet(result, "GameplayModelAssets", GetModelWarmAssetPaths);
             AddAssetSet(result, "GameplayVfxCache", GetRetainedVfxWarmPaths);
+            AddAssetSet(result, "GameplayCardArt", GetCardArtWarmPaths);
         }
         if (IsLearnedWarmListEnabled())
         {
@@ -515,6 +519,8 @@ public static class LifecycleAndPerformancePatches
         }
         if (missingInBuild > 0)
             PatchHelper.Log($"[PreloadDiag] warm path filter dropped {missingInBuild:N0} asset(s) not present in this build ({candidates.Length - missingInBuild:N0}/{candidates.Length:N0} kept).");
+        if (_monstersVisited > 0)
+            PatchHelper.Log($"[PreloadDiag] monster warm pass: visited={_monstersVisited:N0} visuals_fallback={_monstersFallenBack:N0} list_failures={_monsterListFailures:N0}.");
         return loadable.OrderBy(path => path, StringComparer.Ordinal).ToArray();
     }
 
@@ -621,7 +627,7 @@ public static class LifecycleAndPerformancePatches
         TryAddModelAssets(result, "AllCards.RunAssetPaths", () => ModelDb.AllCards.SelectMany(card => card.RunAssetPaths));
         TryAddModelAssets(result, "AllCharacters.AssetPaths", () => ModelDb.AllCharacters.SelectMany(character => character.AssetPaths));
         TryAddModelAssets(result, "AllCharacters.CharacterSelect", () => ModelDb.AllCharacters.SelectMany(character => character.AssetPathsCharacterSelect));
-        TryAddModelAssets(result, "AllActs.AssetPaths", () => ModelDb.Acts.SelectMany(act => act.AssetPaths));
+        AddModelAssetsPerItem(result, "AllActs.AssetPaths", () => ModelDb.Acts, act => act.AssetPaths);
         TryAddModelAssets(result, "AllPowers.IconPaths", () => ModelDb.AllPowers.SelectMany(power => GetReflectedStringPaths(power, "IconPath", "PackedIconPath", "ResolvedBigIconPath")));
         TryAddModelAssets(result, "AllRelics.IconPaths", () => ModelDb.AllRelics.SelectMany(relic => GetReflectedStringPaths(relic, "IconPath", "PackedIconPath", "ResolvedBigIconPath")));
         TryAddModelAssets(result, "AllPotions.ImagePaths", () => ModelDb.AllPotions.SelectMany(potion => GetReflectedStringPaths(potion, "ImagePath", "OutlinePath")));
@@ -663,7 +669,7 @@ public static class LifecycleAndPerformancePatches
         result.UnionWith(GetReflectedStringPaths(encounter, "ScenePath", "BossNodePath"));
         TryAddModelAssets(result, "Encounter.ExtraAssetPaths", () => encounter.ExtraAssetPaths);
         TryAddModelAssets(result, "Encounter.MapNodeAssetPaths", () => encounter.MapNodeAssetPaths);
-        TryAddModelAssets(result, "Encounter.AllPossibleMonsters", () => encounter.AllPossibleMonsters.SelectMany(monster => monster.AssetPaths));
+        AddMonsterWarmPaths(result, encounter);
         return result;
     }
 
@@ -681,6 +687,128 @@ public static class LifecycleAndPerformancePatches
         {
             PatchHelper.Log($"Android gameplay warm asset collection failed for {label}: {exception.Message}");
         }
+    }
+
+    // One model that refuses to enumerate outside a run must not cancel everything behind it.
+    // MonsterModel.AssetPaths walks the monster's intents, and several monsters build those intents
+    // through members that require a run-scoped mutable instance (AbstractModel.AssertMutable threw
+    // "Canonical model of type ... used in incorrect place"), which used to drop the whole
+    // encounter's monster set, and the same shape killed every act in AllActs.AssetPaths (F98).
+    private static void AddModelAssetsPerItem<TSource>(
+        HashSet<string> target,
+        string label,
+        Func<IEnumerable<TSource>> source,
+        Func<TSource, IEnumerable<string>> provider)
+    {
+        int entries = 0;
+        int failures = 0;
+        try
+        {
+            foreach (TSource item in source())
+            {
+                entries++;
+                try
+                {
+                    foreach (string path in provider(item))
+                    {
+                        if (!string.IsNullOrWhiteSpace(path))
+                            target.Add(path);
+                    }
+                }
+                catch (Exception exception)
+                {
+                    failures++;
+                    if (failures <= 3)
+                        PatchHelper.Log($"Android gameplay warm asset collection skipped one {label} entry ({item?.GetType().Name}): {exception.Message}");
+                }
+            }
+        }
+        catch (Exception exception)
+        {
+            PatchHelper.Log($"Android gameplay warm asset collection failed for {label}: {exception.Message}");
+        }
+        if (failures > 0)
+            PatchHelper.Log($"[PreloadDiag] {label}: entries={entries:N0} recovered_by_per_entry_isolation={failures:N0} total_unique={target.Count:N0}.");
+    }
+
+    private static void AddMonsterWarmPaths(HashSet<string> target, EncounterModel encounter)
+    {
+        IEnumerable<MonsterModel> monsters;
+        try
+        {
+            monsters = encounter.AllPossibleMonsters;
+        }
+        catch (Exception exception)
+        {
+            _monsterListFailures++;
+            if (_monsterListFailures <= 3)
+                PatchHelper.Log($"Android gameplay warm monster list unavailable for one encounter: {exception.Message}");
+            return;
+        }
+        foreach (MonsterModel monster in monsters)
+        {
+            if (monster == null)
+                continue;
+            _monstersVisited++;
+            try
+            {
+                foreach (string path in monster.AssetPaths)
+                {
+                    if (!string.IsNullOrWhiteSpace(path))
+                        target.Add(path);
+                }
+            }
+            catch (Exception exception)
+            {
+                // VisualsPath is a plain path string, so the creature's visuals still get warmed.
+                int kept = 0;
+                foreach (string fallback in GetReflectedStringPaths(monster, "VisualsPath"))
+                {
+                    if (target.Add(fallback))
+                        kept++;
+                }
+                _monstersFallenBack++;
+                if (_monstersFallenBack <= 3)
+                    PatchHelper.Log($"Android gameplay warm monster fallback: {monster.GetType().Name} blocked by {exception.Message}, visuals path kept ({kept} new).");
+            }
+        }
+    }
+
+    // Card art goes through CardModel.Portrait -> ResourceLoader.Load, which bypasses
+    // PreloadManager.Cache, so a missing card portrait never produces a cache-miss line (F98).
+    // Loading the same paths here puts them in the engine's resource cache before the first reveal.
+    private static IEnumerable<string> GetCardArtWarmPaths()
+    {
+        if (!IsCardArtWarmupEnabled())
+            return Array.Empty<string>();
+        var paths = new List<string>();
+        int failures = 0;
+        foreach (CardModel card in ModelDb.AllCards)
+        {
+            if (card == null)
+                continue;
+            try
+            {
+                // NCard pulls Portrait, PortraitBorder, Frame, BannerTexture, FrameMaterial,
+                // BannerMaterial and EnergyIcon off the model; only the shared materials are in the
+                // static list, so enumerate every per-card texture path the card exposes.
+                foreach (string path in GetReflectedStringPaths(card, "PortraitPath", "FramePath", "BannerTexturePath", "PortraitBorderPath", "EnergyIconPath", "OverlayPath", "AncientBorderPath", "AncientTextBgPath"))
+                    paths.Add(path);
+            }
+            catch (Exception exception)
+            {
+                failures++;
+                if (failures <= 3)
+                    PatchHelper.Log($"Android gameplay warm card portrait path unavailable ({card.GetType().Name}): {exception.Message}");
+            }
+        }
+        PatchHelper.Log($"[PreloadDiag] card art collection: cards={ModelDb.AllCards.Count()} paths={paths.Count:N0} path_failures={failures:N0}.");
+        return paths;
+    }
+
+    private static bool IsCardArtWarmupEnabled()
+    {
+        return string.Equals(AndroidSettingsBridge.GetString("preload_card_art_warmup_mode", "all"), "all", StringComparison.OrdinalIgnoreCase);
     }
 
     private static IEnumerable<string> GetReflectedStringPaths(object source, params string[] propertyNames)

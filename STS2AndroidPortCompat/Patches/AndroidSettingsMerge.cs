@@ -31,6 +31,15 @@ public static class AndroidSettingsMerge
         "preload_protect_warm_cache_enabled",
         "preload_gameplay_assets_enabled",
         "preload_learned_assets_enabled",
+        // Vendor-only keys must be listed here or the game's own SettingsSave write drops them on
+        // exit (observed 2026-10-09: preload_diag_snapshots vanished 79->78 keys mid-task).
+        "preload_diag_snapshots",
+        "preload_card_art_warmup_mode",
+        "android_render_msaa_2d",
+        "android_render_msaa_3d",
+        "android_render_texture_filter",
+        "android_render_hdr_2d",
+        "preload_scope_probe_enabled",
         "global_scale",
         "ui_font_size",
         "ui_font_scale_percent",

@@ -162,6 +162,8 @@ public static class ModEntry
             RuntimeAssetLoadingPatches.Apply(_harmony);
             SpineSkeletonDataSafetyPatches.Apply(_harmony);
             QuickRestartPatches.Apply(_harmony);
+            AndroidRenderBudgetPatches.Apply(_harmony);
+            RunScopedPreloadPatches.Apply(_harmony);
             LifecycleAndPerformancePatches.Apply(_harmony);
         });
 

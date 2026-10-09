@@ -40,6 +40,7 @@ public static class AndroidSettingsMerge
         "android_render_texture_filter",
         "android_render_hdr_2d",
         "preload_scope_probe_enabled",
+        "preload_scope_mode",
         "global_scale",
         "ui_font_size",
         "ui_font_scale_percent",

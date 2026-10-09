@@ -12,22 +12,25 @@ using STS2Mobile.Android;
 
 namespace STS2Mobile.Patches;
 
-// TASK-051, Step 0 of the run/act-scoped preload design (user proposal 2026-10-09).
+// TASK-051: scope the warm-cache to the run's character and the current act, the way the user
+// designed it on 2026-10-09 (load this act's monsters, drop the previous act's; preload only the
+// chosen character's cards).
 //
-// The game already owns the two scopes this design needs: AssetSets.RunSet is rebuilt by
-// PreloadManager.GetRunAssetPaths(characters, isMultiplayer) at run start, and AssetSets.Act is
-// REPLACED with act.AssetPaths on every act entry (PreloadManager.cs:77), with LoadActAssets called
-// again on act advance (RunManager.cs:2654). So "load this act's monsters, drop the previous act's"
-// is the game's own behaviour; what defeats it today is our global warm-cache protection.
+// Why these two hook points: the game already rebuilds AssetSets.RunSet from
+// PreloadManager.GetRunAssetPaths(characters, isMultiplayer) at run start and REPLACES AssetSets.Act
+// with act.AssetPaths on every act entry (PreloadManager.cs:77), then loads Common+Run+Act inside
+// its own loading session (LoadAssetSets("Act="+act.Id.Entry, ...)). Enriching those two path
+// sources therefore puts our extras in the game's own loading screen and under the game's own
+// per-act replacement, instead of inventing a parallel loader.
 //
-// Step 0 changes no loading, no unloading and no collections. It postfixes the two game entry
-// points and reports, on device: which act/character scope we are in, how many paths the game's own
-// sets hold, and what a scoped monster/card enumeration would cost compared with today's global
-// preload. Everything here is read-only enumeration of path strings.
+// Step S0 (report-only) and step S1 (enrichment) live together because they are the same concern.
+// preload_scope_mode=global (default) keeps every previous behaviour: nothing is added and nothing
+// is skipped, only the S0 report lines are emitted. preload_scope_mode=scoped turns on the
+// enrichment and makes the startup collector skip the groups this unit now covers.
 public static class RunScopedPreloadPatches
 {
-    private const string Step = "S0";
-    private const string Tag = "[RunScope S0]";
+    internal const string Tag = "[RunScope]";
+    private const string ScopeModeKey = "preload_scope_mode";
 
     private static readonly string[] CardPathProperties =
     {
@@ -35,15 +38,27 @@ public static class RunScopedPreloadPatches
         "EnergyIconPath", "OverlayPath", "AncientBorderPath", "AncientTextBgPath",
     };
 
+    private static readonly string[] EncounterPathProperties =
+    {
+        "ScenePath", "BossNodePath",
+    };
+
     private static ulong _lastReportedMsec;
     private static int _actReports;
     private static int _runReports;
+    private static readonly Dictionary<string, string[]> ActExtrasCache = new Dictionary<string, string[]>(StringComparer.Ordinal);
+    private static readonly Dictionary<string, string[]> RunExtrasCache = new Dictionary<string, string[]>(StringComparer.Ordinal);
+
+    public static bool IsScopedMode()
+    {
+        return string.Equals(AndroidSettingsBridge.GetString(ScopeModeKey, "global"), "scoped", StringComparison.OrdinalIgnoreCase);
+    }
 
     public static void Apply(Harmony harmony)
     {
         if (!AndroidSettingsBridge.GetBool("preload_scope_probe_enabled", true))
         {
-            PatchHelper.Log($"{Tag} disabled by preload_scope_probe_enabled=false (step {Step}).");
+            PatchHelper.Log($"{Tag} disabled by preload_scope_probe_enabled=false.");
             return;
         }
 
@@ -51,14 +66,18 @@ public static class RunScopedPreloadPatches
         {
             var loadAct = AccessTools.Method(typeof(PreloadManager), nameof(PreloadManager.LoadActAssets));
             var loadRun = AccessTools.Method(typeof(PreloadManager), nameof(PreloadManager.LoadRunAssets));
-            if (loadAct == null || loadRun == null)
+            var getRunPaths = AccessTools.Method(typeof(PreloadManager), "GetRunAssetPaths");
+            var actAssetPaths = AccessTools.PropertyGetter(typeof(ActModel), nameof(ActModel.AssetPaths));
+            if (loadAct == null || loadRun == null || getRunPaths == null || actAssetPaths == null)
             {
-                PatchHelper.Log($"{Tag} target lookup failed: LoadActAssets={loadAct != null} LoadRunAssets={loadRun != null}.");
+                PatchHelper.Log($"{Tag} target lookup failed: LoadActAssets={loadAct != null} LoadRunAssets={loadRun != null} GetRunAssetPaths={getRunPaths != null} ActModel.AssetPaths={actAssetPaths != null}.");
                 return;
             }
             harmony.Patch(loadAct, postfix: new HarmonyMethod(typeof(RunScopedPreloadPatches), nameof(LoadActAssetsPostfix)));
             harmony.Patch(loadRun, postfix: new HarmonyMethod(typeof(RunScopedPreloadPatches), nameof(LoadRunAssetsPostfix)));
-            PatchHelper.Log($"{Tag} probe installed: step={Step} mode=report-only targets=PreloadManager.LoadActAssets,PreloadManager.LoadRunAssets card_props={CardPathProperties.Length}");
+            harmony.Patch(getRunPaths, postfix: new HarmonyMethod(typeof(RunScopedPreloadPatches), nameof(GetRunAssetPathsPostfix)));
+            harmony.Patch(actAssetPaths, postfix: new HarmonyMethod(typeof(RunScopedPreloadPatches), nameof(ActAssetPathsPostfix)));
+            PatchHelper.Log($"{Tag} installed: mode={(IsScopedMode() ? "scoped" : "global")} report=LoadActAssets+LoadRunAssets enrich=GetRunAssetPaths(cards)+ActModel.AssetPaths(monsters) card_props={CardPathProperties.Length}");
         }
         catch (Exception exception)
         {
@@ -66,22 +85,200 @@ public static class RunScopedPreloadPatches
         }
     }
 
-    public static void LoadActAssetsPostfix(ActModel act)
+    // ---- step S1: enrichment of the game's own scoped sets ----
+
+    public static void GetRunAssetPathsPostfix(IEnumerable<CharacterModel> characters, bool isMultiplayer, ref IEnumerable<string> __result)
     {
-        _actReports++;
+        if (!IsScopedMode() || __result == null)
+            return;
         var timer = Stopwatch.StartNew();
         try
         {
-            string scope = DescribeScope();
-            int gameActPaths = SafeCount(() => AssetSets.Act?.Count ?? -1);
-            int monsters = SafeCount(() => act?.AllMonsters?.Count() ?? -1);
-            int encounters = SafeCount(() => act?.AllEncounters?.Count() ?? -1);
-            var monsterPaths = CountMonsterAssetPaths(act);
-            PatchHelper.Log($"{Tag} act-enter #{_actReports}: {scope} game_act_set={gameActPaths:N0} monsters={monsters:N0} encounters={encounters:N0} monster_paths={monsterPaths.Paths:N0} monster_guard_fallback={monsterPaths.GuardBlocked:N0} monster_list_failures={monsterPaths.Failures:N0} elapsed={timer.ElapsedMilliseconds}ms {MemoryLine()}");
+            var chosen = (characters ?? Enumerable.Empty<CharacterModel>()).Where(c => c != null).ToArray();
+            string key = string.Join("+", chosen.Select(Name));
+            bool cacheHit = RunExtrasCache.ContainsKey(key);
+            string[] extras = cacheHit ? RunExtrasCache[key] : CacheRunExtras(key, chosen);
+            var merged = new HashSet<string>(__result, StringComparer.Ordinal);
+            int before = merged.Count;
+            foreach (string path in extras)
+                merged.Add(path);
+            PatchHelper.Log($"{Tag} S1 run-enrich: characters={key} game_paths={before:N0} scoped_added={merged.Count - before:N0} scoped_total={merged.Count:N0} cache={(cacheHit ? "hit" : "built")} multiplayer={isMultiplayer} elapsed={timer.ElapsedMilliseconds}ms");
+            __result = merged;
         }
         catch (Exception exception)
         {
-            PatchHelper.Log($"{Tag} act-enter report failed: {exception.GetType().Name}: {exception.Message}");
+            PatchHelper.Log($"{Tag} S1 run-enrich failed: {exception.GetType().Name}: {exception.Message}");
+        }
+    }
+
+    public static void ActAssetPathsPostfix(ActModel __instance, ref IEnumerable<string> __result)
+    {
+        if (!IsScopedMode() || __instance == null || __result == null)
+            return;
+        var timer = Stopwatch.StartNew();
+        try
+        {
+            string key = Name(__instance);
+            string[] extras;
+            bool cacheHit = ActExtrasCache.TryGetValue(key, out extras) && extras != null;
+            if (!cacheHit)
+                extras = CacheActExtras(key, __instance);
+
+            var merged = new HashSet<string>(__result, StringComparer.Ordinal);
+            int before = merged.Count;
+            foreach (string path in extras)
+                merged.Add(path);
+            PatchHelper.Log($"{Tag} S1 act-enrich: act={key} game_paths={before:N0} scoped_added={merged.Count - before:N0} scoped_total={merged.Count:N0} cache={(cacheHit ? "hit" : "built")} elapsed={timer.ElapsedMilliseconds}ms {MemoryLine()}");
+            __result = merged;
+        }
+        catch (Exception exception)
+        {
+            PatchHelper.Log($"{Tag} S1 act-enrich failed: {exception.GetType().Name}: {exception.Message}");
+        }
+    }
+
+    private static string[] CacheRunExtras(string key, CharacterModel[] characters)
+    {
+        var result = new HashSet<string>(StringComparer.Ordinal);
+        int cards = 0;
+        int failures = 0;
+        foreach (CharacterModel character in characters)
+        {
+            cards += AddCardPaths(result, SafeCards(character?.CardPool), out int perCharacterFailures);
+            failures += perCharacterFailures;
+        }
+        foreach (CardPoolModel pool in SafeSharedPools())
+            cards += AddCardPaths(result, pool == null ? null : pool.AllCards, out _);
+        RunExtrasCache[key] = result.ToArray();
+        PatchHelper.Log($"{Tag} S1 run extras built: characters={key} cards={cards:N0} paths={result.Count:N0} path_failures={failures:N0}");
+        return RunExtrasCache[key];
+    }
+
+    private static string[] CacheActExtras(string key, ActModel act)
+    {
+        var result = new HashSet<string>(StringComparer.Ordinal);
+        var timer = Stopwatch.StartNew();
+        int visited = 0;
+        int blocked = 0;
+        int encounters = 0;
+        int encounterFailures = 0;
+
+        foreach (EncounterModel encounter in SafeEnumerate(() => act.AllEncounters))
+        {
+            if (encounter == null)
+                continue;
+            encounters++;
+            try
+            {
+                foreach (string path in ReflectPaths(encounter, EncounterPathProperties))
+                    result.Add(path);
+                foreach (string path in SafeEnumerableStrings(() => encounter.ExtraAssetPaths))
+                    result.Add(path);
+                foreach (string path in SafeEnumerableStrings(() => encounter.MapNodeAssetPaths))
+                    result.Add(path);
+                foreach (MonsterModel monster in SafeEnumerate(() => encounter.AllPossibleMonsters))
+                    AddMonsterPaths(result, monster, ref visited, ref blocked);
+            }
+            catch (Exception exception)
+            {
+                encounterFailures++;
+                if (encounterFailures <= 3)
+                    PatchHelper.Log($"{Tag} S1 encounter skipped ({Name(encounter)}): {exception.GetType().Name}: {exception.Message}");
+            }
+        }
+
+        foreach (MonsterModel monster in SafeEnumerate(() => act.AllMonsters))
+            AddMonsterPaths(result, monster, ref visited, ref blocked);
+
+        ActExtrasCache[key] = result.ToArray();
+        PatchHelper.Log($"{Tag} S1 act extras built: act={key} encounters={encounters:N0} monsters_visited={visited:N0} guard_fallback={blocked:N0} encounter_failures={encounterFailures:N0} paths={result.Count:N0} elapsed={timer.ElapsedMilliseconds}ms");
+        return ActExtrasCache[key];
+    }
+
+    private static void AddMonsterPaths(HashSet<string> target, MonsterModel monster, ref int visited, ref int blocked)
+    {
+        if (monster == null)
+            return;
+        visited++;
+        try
+        {
+            foreach (string path in monster.AssetPaths ?? Enumerable.Empty<string>())
+            {
+                if (!string.IsNullOrWhiteSpace(path))
+                    target.Add(path);
+            }
+        }
+        catch (Exception exception)
+        {
+            bool guard = exception.Message.Contains("incorrect place");
+            if (guard)
+                blocked++;
+            // VisualsPath is a plain path string, so the creature's visuals warm even when its
+            // intents need a run-scoped mutable instance (TASK-051 F99).
+            foreach (string fallback in ReflectPaths(monster, new[] { "VisualsPath" }))
+                target.Add(fallback);
+        }
+    }
+
+    private static int AddCardPaths(HashSet<string> target, IEnumerable<CardModel> cards, out int failures)
+    {
+        int count = 0;
+        failures = 0;
+        foreach (CardModel card in SafeEnumerate(() => cards))
+        {
+            if (card == null)
+                continue;
+            count++;
+            try
+            {
+                foreach (string path in ReflectPaths(card, CardPathProperties))
+                    target.Add(path);
+            }
+            catch
+            {
+                failures++;
+            }
+        }
+        return count;
+    }
+
+    private static IEnumerable<CardModel> SafeCards(CardPoolModel pool)
+    {
+        try
+        {
+            return pool?.AllCards;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static IEnumerable<CardPoolModel> SafeSharedPools()
+    {
+        try
+        {
+            return ModelDb.AllSharedCardPools ?? Enumerable.Empty<CardPoolModel>();
+        }
+        catch
+        {
+            return Enumerable.Empty<CardPoolModel>();
+        }
+    }
+
+    // ---- step S0: report the scope and what each way costs, change nothing ----
+
+    public static void LoadActAssetsPostfix(ActModel act)
+    {
+        _actReports++;
+        try
+        {
+            PathCount monsters = CountMonsterAssetPaths(act);
+            PatchHelper.Log($"{Tag} S0 act-enter #{_actReports}: {DescribeScope()} mode={(IsScopedMode() ? "scoped" : "global")} game_act_set={SafeCount(() => AssetSets.Act?.Count ?? -1):N0} monsters={monsters.Total:N0} encounters={SafeCount(() => act?.AllEncounters?.Count() ?? -1):N0} monster_paths={monsters.Paths:N0} guard_fallback={monsters.GuardBlocked:N0} list_failures={monsters.Failures:N0} cached_extras={ActExtrasCache.Count} elapsed={monsters.ElapsedMilliseconds}ms {MemoryLine()}");
+        }
+        catch (Exception exception)
+        {
+            PatchHelper.Log($"{Tag} S0 act-enter report failed: {exception.GetType().Name}: {exception.Message}");
         }
     }
 
@@ -92,29 +289,112 @@ public static class RunScopedPreloadPatches
         try
         {
             var chosen = (characters ?? Enumerable.Empty<CharacterModel>()).Where(c => c != null).ToArray();
-            string chosenIds = string.Join("+", chosen.Select(c => Name(c)));
-            int scopedCards = 0;
-            int scopedPaths = 0;
-            int failures = 0;
+            string chosenIds = string.Join("+", chosen.Select(Name));
+            var scratch = new HashSet<string>(StringComparer.Ordinal);
+            int characterCards = 0;
+            int sharedCards = 0;
+            int pathFailures = 0;
             foreach (CharacterModel character in chosen)
             {
-                int cards = SafeCount(() => character.CardPool?.AllCards?.Count() ?? -1);
-                if (cards > 0)
-                    scopedCards += cards;
-                scopedPaths += CountCardPaths(character, out int cardFailures);
-                failures += cardFailures;
+                characterCards += AddCardPaths(scratch, SafeCards(character?.CardPool), out int failures);
+                pathFailures += failures;
             }
-            int sharedCards = SafeCount(() => ModelDb.AllSharedCardPools.Sum(p => p.AllCards.Count()));
-            int sharedPaths = ModelDb.AllSharedCardPools.Sum(p => CountCardPaths(p.AllCards, out _));
-            int globalCards = SafeCount(() => ModelDb.AllCards.Count());
-            PatchHelper.Log($"{Tag} run-enter #{_runReports}: {DescribeScope()} characters={chosenIds} scoped_cards={scopedCards:N0} scoped_card_paths={scopedPaths:N0} shared_cards={sharedCards:N0} shared_paths={sharedPaths:N0} path_failures={failures:N0} global_cards_for_reference={globalCards:N0} game_run_set={SafeCount(() => AssetSets.RunSet?.Count ?? -1)} elapsed={timer.ElapsedMilliseconds}ms {MemoryLine()}");
+            foreach (CardPoolModel pool in SafeSharedPools())
+                sharedCards += AddCardPaths(scratch, pool == null ? null : pool.AllCards, out _);
+            PatchHelper.Log($"{Tag} S0 run-enter #{_runReports}: {DescribeScope()} mode={(IsScopedMode() ? "scoped" : "global")} characters={chosenIds} character_cards={characterCards:N0} shared_cards={sharedCards:N0} scoped_card_paths={scratch.Count:N0} path_failures={pathFailures:N0} global_cards_for_reference={SafeCount(() => ModelDb.AllCards.Count()):N0} game_run_set={SafeCount(() => AssetSets.RunSet?.Count ?? -1):N0} cached_extras={RunExtrasCache.Count} elapsed={timer.ElapsedMilliseconds}ms {MemoryLine()}");
         }
         catch (Exception exception)
         {
-            PatchHelper.Log($"{Tag} run-enter report failed: {exception.GetType().Name}: {exception.Message}");
+            PatchHelper.Log($"{Tag} S0 run-enter report failed: {exception.GetType().Name}: {exception.Message}");
         }
     }
 
+    private readonly struct PathCount
+    {
+        public PathCount(int total, int paths, int guardBlocked, int failures, long elapsedMilliseconds)
+        {
+            Total = total;
+            Paths = paths;
+            GuardBlocked = guardBlocked;
+            Failures = failures;
+            ElapsedMilliseconds = elapsedMilliseconds;
+        }
+
+        public int Total { get; }
+        public int Paths { get; }
+        public int GuardBlocked { get; }
+        public int Failures { get; }
+        public long ElapsedMilliseconds { get; }
+    }
+
+    private static PathCount CountMonsterAssetPaths(ActModel act)
+    {
+        var timer = Stopwatch.StartNew();
+        int paths = 0;
+        int blocked = 0;
+        int failures = 0;
+        int total = 0;
+        if (act != null)
+        {
+            foreach (MonsterModel monster in SafeEnumerate(() => act.AllMonsters))
+            {
+                if (monster == null)
+                    continue;
+                total++;
+                try
+                {
+                    paths += monster.AssetPaths?.Count() ?? 0;
+                }
+                catch (Exception exception)
+                {
+                    if (exception.Message.Contains("incorrect place"))
+                        blocked++;
+                    else
+                        failures++;
+                }
+            }
+        }
+        return new PathCount(total, paths, blocked, failures, timer.ElapsedMilliseconds);
+    }
+
+    private static IEnumerable<T> SafeEnumerate<T>(Func<IEnumerable<T>> provider)
+    {
+        try
+        {
+            return provider() ?? Enumerable.Empty<T>();
+        }
+        catch
+        {
+            return Enumerable.Empty<T>();
+        }
+    }
+
+    private static IEnumerable<string> SafeEnumerableStrings(Func<IEnumerable<string>> provider)
+    {
+        return SafeEnumerate(provider);
+    }
+
+    private static List<string> ReflectPaths(object source, string[] properties)
+    {
+        var result = new List<string>();
+        Type type = source.GetType();
+        foreach (string property in properties)
+        {
+            try
+            {
+                var info = type.GetProperty(property, System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+                if (info == null || info.PropertyType != typeof(string))
+                    continue;
+                if (info.GetValue(source) is string value && !string.IsNullOrWhiteSpace(value))
+                    result.Add(value);
+            }
+            catch
+            {
+                // A property that cannot answer contributes no path; the asset stays on the old path.
+            }
+        }
+        return result;
+    }
 
     private static string DescribeScope()
     {
@@ -123,24 +403,12 @@ public static class RunScopedPreloadPatches
             RunState state = RunManager.Instance?.DebugOnlyGetState();
             if (state == null)
                 return "scope=no-run";
-            string characters = string.Join("+", SafePlayers(state).Select(p => Name(p?.Character)).Where(n => !string.IsNullOrEmpty(n)));
+            string characters = string.Join("+", SafeEnumerate(() => state.Players).Select(p => Name(p?.Character)).Where(n => !string.IsNullOrEmpty(n)));
             return $"scope=act{state.CurrentActIndex}+{Name(state.Act)} floor={state.ActFloor} players={characters}";
         }
         catch (Exception exception)
         {
             return $"scope=unavailable({exception.GetType().Name}:{exception.Message})";
-        }
-    }
-
-    private static IEnumerable<Player> SafePlayers(RunState state)
-    {
-        try
-        {
-            return state.Players ?? Enumerable.Empty<Player>();
-        }
-        catch
-        {
-            return Enumerable.Empty<Player>();
         }
     }
 
@@ -158,109 +426,6 @@ public static class RunScopedPreloadPatches
         {
             return model == null ? "-" : model.GetType().Name;
         }
-    }
-
-    private readonly struct PathCount
-    {
-        public PathCount(int paths, int guardBlocked, int failures)
-        {
-            Paths = paths;
-            GuardBlocked = guardBlocked;
-            Failures = failures;
-        }
-
-        public int Paths { get; }
-        public int GuardBlocked { get; }
-        public int Failures { get; }
-    }
-
-    private static PathCount CountMonsterAssetPaths(ActModel act)
-    {
-        int paths = 0;
-        int blocked = 0;
-        int failures = 0;
-        if (act == null)
-            return new PathCount(0, 0, 0);
-        try
-        {
-            foreach (MonsterModel monster in act.AllMonsters ?? Enumerable.Empty<MonsterModel>())
-            {
-                if (monster == null)
-                    continue;
-                try
-                {
-                    paths += monster.AssetPaths?.Count() ?? 0;
-                }
-                catch (Exception exception)
-                {
-                    if (exception.GetType().Name.Contains("Canonical") || exception.Message.Contains("incorrect place"))
-                        blocked++;
-                    else
-                        failures++;
-                }
-            }
-        }
-        catch (Exception exception)
-        {
-            failures++;
-            PatchHelper.Log($"{Tag} act monster list unavailable: {exception.GetType().Name}: {exception.Message}");
-        }
-        return new PathCount(paths, blocked, failures);
-    }
-
-    private static int CountCardPaths(IEnumerable<CardModel> cards, out int failures)
-    {
-        int count = 0;
-        failures = 0;
-        foreach (CardModel card in cards ?? Enumerable.Empty<CardModel>())
-        {
-            if (card == null)
-                continue;
-            try
-            {
-                count += ReflectPaths(card).Count;
-            }
-            catch
-            {
-                failures++;
-            }
-        }
-        return count;
-    }
-
-    private static int CountCardPaths(CharacterModel character, out int failures)
-    {
-        try
-        {
-            return CountCardPaths(character?.CardPool?.AllCards, out failures);
-        }
-        catch
-        {
-            failures = 0;
-            return 0;
-        }
-    }
-
-    private static List<string> ReflectPaths(object source)
-    {
-        var result = new List<string>();
-        Type type = source.GetType();
-        foreach (string property in CardPathProperties)
-        {
-            try
-            {
-                var info = type.GetProperty(property, System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-                if (info == null || info.PropertyType != typeof(string))
-                    continue;
-                if (info.GetValue(source) is string value && !string.IsNullOrWhiteSpace(value))
-                    result.Add(value);
-            }
-            catch
-            {
-                // A property that cannot answer simply contributes no path; the card stays unloaded.
-            }
-        }
-        return result;
     }
 
     private static int SafeCount(Func<int> provider)

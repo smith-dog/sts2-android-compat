@@ -627,13 +627,18 @@ public static class LifecycleAndPerformancePatches
         TryAddModelAssets(result, "AllCards.RunAssetPaths", () => ModelDb.AllCards.SelectMany(card => card.RunAssetPaths));
         TryAddModelAssets(result, "AllCharacters.AssetPaths", () => ModelDb.AllCharacters.SelectMany(character => character.AssetPaths));
         TryAddModelAssets(result, "AllCharacters.CharacterSelect", () => ModelDb.AllCharacters.SelectMany(character => character.AssetPathsCharacterSelect));
-        AddModelAssetsPerItem(result, "AllActs.AssetPaths", () => ModelDb.Acts, act => act.AssetPaths);
+        if (RunScopedPreloadPatches.IsScopedMode())
+            PatchHelper.Log($"{RunScopedPreloadPatches.Tag} S1 startup skip: AllActs/AllEncounters are enriched per act at LoadActAssets instead (mutable act instance also unlocks the monsters that throw on canonical ones).");
+        else
+        {
+            AddModelAssetsPerItem(result, "AllActs.AssetPaths", () => ModelDb.Acts, act => act.AssetPaths);
+            TryAddModelAssets(result, "AllEncounters.StaticAssets", () => ModelDb.AllEncounters.SelectMany(GetEncounterWarmAssetPaths));
+        }
         TryAddModelAssets(result, "AllPowers.IconPaths", () => ModelDb.AllPowers.SelectMany(power => GetReflectedStringPaths(power, "IconPath", "PackedIconPath", "ResolvedBigIconPath")));
         TryAddModelAssets(result, "AllRelics.IconPaths", () => ModelDb.AllRelics.SelectMany(relic => GetReflectedStringPaths(relic, "IconPath", "PackedIconPath", "ResolvedBigIconPath")));
         TryAddModelAssets(result, "AllPotions.ImagePaths", () => ModelDb.AllPotions.SelectMany(potion => GetReflectedStringPaths(potion, "ImagePath", "OutlinePath")));
         TryAddModelAssets(result, "AllOrbs.AssetPaths", () => ModelDb.Orbs.SelectMany(orb => orb.AssetPaths));
         TryAddModelAssets(result, "AllEvents.BasicAssetPaths", () => ModelDb.AllEvents.SelectMany(GetEventWarmAssetPaths));
-        TryAddModelAssets(result, "AllEncounters.StaticAssets", () => ModelDb.AllEncounters.SelectMany(GetEncounterWarmAssetPaths));
         return result;
     }
 
@@ -808,6 +813,8 @@ public static class LifecycleAndPerformancePatches
 
     private static bool IsCardArtWarmupEnabled()
     {
+        if (RunScopedPreloadPatches.IsScopedMode())
+            return false;
         return string.Equals(AndroidSettingsBridge.GetString("preload_card_art_warmup_mode", "all"), "all", StringComparison.OrdinalIgnoreCase);
     }
 

@@ -5,36 +5,69 @@ using System.Runtime.InteropServices;
 
 namespace STS2Mobile.DevTools;
 
-// Reads /proc/<pid>/task/<tid>/stat (or /proc/self/stat when the thread id is unavailable) to answer a
-// question the engine cannot: during a long frame, was the process *executing* or *blocked*?
-// RenderingServer's setup/measured times exclude _process and every other engine subsystem, so a
-// several-hundred-millisecond frame can look "free" on every engine metric while the main thread is
-// either running managed code or stalled on major faults (swap-in under this device's memory pressure).
-// utime/stime come back in USER_HZ ticks (100/s on Android); minflt/majflt are counters, not times.
+// Reads the executing thread's /proc stat line to answer a question the engine cannot: during a long
+// frame, was the thread *executing* or *blocked*? RenderingServer's setup/measured times exclude
+// _process and every other engine subsystem, so a several-hundred-millisecond frame can read as
+// "free" on every engine metric while the thread is computing (script, shader compile, Spine) or
+// waiting (io, lock, swap-in).
+//
+// Two hard-won constraints:
+//  * Times come from /proc in USER_HZ ticks and Android's USER_HZ is 100, so **one tick = 10 ms**.
+//    The first version divided by 10 instead of multiplying; a direct on-device comparison (1524 ticks
+//    of growth over 60 s wall = 15.2 s of cpu = 25 % of one core) caught it before any conclusion was
+//    drawn from a cpu= number. On this device the time lands almost entirely in stime, because the
+//    main thread is the Vulkan submit thread and kgsl ioctls are kernel time - so utime+stime must be
+//    summed or the reading looks like zero work.
+//  * The read itself costs real time. Opening the file every frame made the probe part of what it
+//    measures, so sampling is rate-limited to an interval of frames and the unit is **off by default**
+//    (`preload_diag_proc_stat`): enable it only for a dedicated attribution window.
 public static class ProcMainThreadProbe
 {
-    private const double TicksPerMillisecond = 10.0; // USER_HZ = 100
+    private const double MsPerTick = 10.0;
 
-    // Fields after the ')' of comm: state ppid pgrp session tty_nr flags minflt cminflt majflt cmajflt utime stime
+    // Fields after the ')' of comm: state ppid pgrp session tty_nr flags minflt cminflt majflt
+    // cmajflt utime stime
     private const int MinFltIndex = 6;
     private const int MajFltIndex = 8;
     private const int UtimeIndex = 10;
     private const int StimeIndex = 11;
 
-    public struct Sample
+    private const int BufferSize = 1024;
+    private static readonly byte[] Buffer = new byte[BufferSize];
+
+    private struct Sample
     {
         public double CpuMs;
         public long MinorFaults;
         public long MajorFaults;
+        public char State;
         public bool Valid;
+    }
+
+    // One completed sampling interval. Rates are per frame; totals describe the whole span.
+    public struct Delta
+    {
+        public bool Valid;
+        public int Frames;
+        public double WallMs;
+        public double CpuMs;
+        public double CpuMsPerFrame;
+        public double BlockedMsPerFrame;
+        public long MinorFaults;
+        public long MajorFaults;
+        public char State;
     }
 
     private static string _statPath;
     private static bool _tried;
-    private static Sample _last;
+    private static Sample _latest;
+    private static Sample _intervalAnchor;
+    private static int _framesInInterval;
+    private static double _wallInInterval;
 
     public static bool Available => _statPath != null;
     public static string Target => _statPath ?? "unavailable";
+    public static char LastState => _latest.Valid ? _latest.State : '?';
 
     // Must be called from the thread whose cost we care about (the Godot main thread).
     public static void Start()
@@ -59,11 +92,13 @@ public static class ProcMainThreadProbe
             }
 
             // Prove the file parses before anyone trusts a number from it, and say which scope we got:
-            // a thread-specific path makes "cpu≈frame length" mean the main thread was executing, while
-            // the process-wide fallback sums every thread.
+            // a thread-specific path lets "cpu rate ~= frame interval" mean this thread was executing,
+            // while the process-wide fallback sums every thread.
             if (TryRead(out Sample sample))
             {
-                PatchHelper.Log($"[ProcStat] armed path={_statPath} scope={(_statPath.Contains("/task/") ? "thread" : "process")} first_reading={Format(sample)}");
+                _latest = sample;
+                _intervalAnchor = sample;
+                PatchHelper.Log($"[ProcStat] armed path={_statPath} scope={(_statPath.Contains("/task/") ? "thread" : "process")} state={sample.State} cpu_total={sample.CpuMs:F0}ms majflt={sample.MajorFaults:N0}");
             }
             else
             {
@@ -78,18 +113,61 @@ public static class ProcMainThreadProbe
         }
     }
 
-    public static bool TryRead(out Sample sample)
+    // Called once per frame; the file is only opened every `everyFrames` frames. Frames in between get
+    // an invalid Delta and callers keep the last valid one - the interval rate is still the right thing
+    // to compare against the frame interval, it is just averaged over the interval.
+    public static Delta SampleFrame(double frameMs, int everyFrames)
+    {
+        if (_statPath == null)
+            return default;
+        if (everyFrames < 1)
+            everyFrames = 1;
+
+        _framesInInterval++;
+        _wallInInterval += frameMs;
+        if (_framesInInterval < everyFrames)
+            return default;
+
+        if (!TryRead(out Sample now))
+            return default;
+        Sample anchor = _intervalAnchor;
+        _latest = now;
+
+        Delta delta = new Delta
+        {
+            Valid = anchor.Valid,
+            Frames = _framesInInterval,
+            WallMs = _wallInInterval,
+            State = now.State
+        };
+        if (anchor.Valid)
+        {
+            delta.CpuMs = Math.Max(0.0, now.CpuMs - anchor.CpuMs);
+            delta.MinorFaults = now.MinorFaults - anchor.MinorFaults;
+            delta.MajorFaults = now.MajorFaults - anchor.MajorFaults;
+            delta.CpuMsPerFrame = delta.CpuMs / _framesInInterval;
+            delta.BlockedMsPerFrame = Math.Max(0.0, _wallInInterval / _framesInInterval - delta.CpuMsPerFrame);
+        }
+
+        _intervalAnchor = now;
+        _framesInInterval = 0;
+        _wallInInterval = 0.0;
+        return delta;
+    }
+
+    private static bool TryRead(out Sample sample)
     {
         sample = default;
         if (_statPath == null)
             return false;
         try
         {
-            string text = File.ReadAllText(_statPath);
-            int close = text.LastIndexOf(')');
-            if (close < 0 || close + 2 >= text.Length)
-                return false;
-            return ParseTail(text, close, out sample);
+            int length;
+            using (FileStream stream = new FileStream(_statPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            {
+                length = stream.Read(Buffer, 0, BufferSize);
+            }
+            return length > 0 && Parse(Buffer, length, out sample);
         }
         catch
         {
@@ -98,98 +176,75 @@ public static class ProcMainThreadProbe
         }
     }
 
-    // Reads the wanted fields without splitting, so the per-frame call allocates nothing beyond the
-    // file text itself.
-    private static bool ParseTail(string text, int close, out Sample sample)
+    // Parses out of the reused byte buffer: no string, no split, no per-token allocation.
+    private static bool Parse(byte[] data, int length, out Sample sample)
     {
         sample = default;
+        int position = 0;
+        while (position < length && data[position] != (byte)')')
+            position++;
+        if (position >= length)
+            return false;
+        position++;
+
         long utime = -1L, stime = -1L, minflt = -1L, majflt = -1L;
+        char state = '?';
         int index = -1;
-        int position = close + 1;
-        int length = text.Length;
         while (position < length)
         {
-            while (position < length && text[position] == ' ')
+            while (position < length && data[position] == (byte)' ')
                 position++;
             if (position >= length)
                 break;
-            int start = position;
-            while (position < length && text[position] != ' ')
-                position++;
             index++;
-            string token = text.Substring(start, position - start);
+            if (index == 0)
+                state = (char)data[position];
+
+            bool negative = data[position] == (byte)'-';
+            if (negative)
+                position++;
+            long value = 0L;
+            bool digits = false;
+            while (position < length && data[position] >= (byte)'0' && data[position] <= (byte)'9')
+            {
+                value = value * 10L + (data[position] - (byte)'0');
+                position++;
+                digits = true;
+            }
+            if (!digits)
+                continue;
+            if (negative)
+                value = -value;
+
             switch (index)
             {
                 case MinFltIndex:
-                    if (!long.TryParse(token, NumberStyles.None, CultureInfo.InvariantCulture, out minflt))
-                        return false;
+                    minflt = value;
                     break;
                 case MajFltIndex:
-                    if (!long.TryParse(token, NumberStyles.None, CultureInfo.InvariantCulture, out majflt))
-                        return false;
+                    majflt = value;
                     break;
                 case UtimeIndex:
-                    if (!long.TryParse(token, NumberStyles.None, CultureInfo.InvariantCulture, out utime))
-                        return false;
+                    utime = value;
                     break;
                 case StimeIndex:
-                    if (!long.TryParse(token, NumberStyles.None, CultureInfo.InvariantCulture, out stime))
+                    stime = value;
+                    if (utime < 0L || minflt < 0L || majflt < 0L)
                         return false;
-                    break;
+                    sample = new Sample
+                    {
+                        CpuMs = (utime + stime) * MsPerTick,
+                        MinorFaults = minflt,
+                        MajorFaults = majflt,
+                        State = state,
+                        Valid = true
+                    };
+                    return true;
             }
             if (index > StimeIndex)
                 break;
         }
-
-        if (utime < 0L || stime < 0L || minflt < 0L || majflt < 0L)
-            return false;
-        sample = new Sample
-        {
-            CpuMs = (utime + stime) / TicksPerMillisecond,
-            MinorFaults = minflt,
-            MajorFaults = majflt,
-            Valid = true
-        };
-        return true;
-    }
-
-    // Frame-to-frame deltas. `blocked` is the wall-clock time the frame spent without burning cpu on
-    // this thread - that is the page-fault/io/scheduler half of a hitch, which no engine metric shows.
-    public struct Delta
-    {
-        public bool Valid;
-        public double CpuMs;
-        public double BlockedMs;
-        public long MinorFaults;
-        public long MajorFaults;
-    }
-
-    public static Delta NextFrameDelta(double frameMs)
-    {
-        if (!TryRead(out Sample now))
-            return new Delta();
-        Sample previous = _last;
-        _last = now;
-        if (!previous.Valid)
-            return new Delta();
-
-        double cpu = now.CpuMs - previous.CpuMs;
-        if (cpu < 0.0)
-            cpu = 0.0;
-        double blocked = frameMs - cpu;
-        return new Delta
-        {
-            Valid = true,
-            CpuMs = cpu,
-            BlockedMs = blocked > 0.0 ? blocked : 0.0,
-            MinorFaults = now.MinorFaults - previous.MinorFaults,
-            MajorFaults = now.MajorFaults - previous.MajorFaults
-        };
-    }
-
-    public static string Format(Sample sample)
-    {
-        return $"cpu_total={sample.CpuMs:F0}ms minflt={sample.MinorFaults:N0} majflt={sample.MajorFaults:N0}";
+        return false;
     }
 
     [DllImport("libc", EntryPoint = "gettid")]
@@ -203,7 +258,7 @@ public static class ProcMainThreadProbe
         }
         catch (Exception exception)
         {
-            // bionic exports gettid() from API 29; fall back to process-wide accounting below.
+            // bionic exports gettid() from API 29; fall back to process-wide accounting above.
             PatchHelper.Log($"[ProcStat] gettid unavailable ({exception.GetType().Name}), using process-wide /proc/self/stat");
             return -1L;
         }

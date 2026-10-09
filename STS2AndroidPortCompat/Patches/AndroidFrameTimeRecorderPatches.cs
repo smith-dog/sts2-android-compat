@@ -79,14 +79,17 @@ public static class AndroidFrameTimeRecorderPatches
     private static double _lastGpuMs = -1.0;
 
     // /proc deltas answer the half the engine cannot see: RenderingServer's times exclude _process and
-    // every other subsystem, so a 0.7s main-thread frame reads as "free" on all three engine metrics.
-    // cpu≈frame means it was executing (script/shader compile/Spine); high blocked with major faults
-    // means it was waiting on swap-in under this device's memory pressure.
+    // every other subsystem, so a 0.7s frame can read as "free" on all of them. The read costs real
+    // time, so it is rate-limited to one sample per interval AND off unless `preload_diag_proc_stat`
+    // is set true - a dedicated attribution window, not a permanent tax on every round.
+    private const int ProcSampleEveryFrames = 16;
     private static bool _procProbeEnabled;
     private static ProcMainThreadProbe.Delta _lastProcDelta;
-    private static double _windowProcCpuSum;
-    private static double _windowProcCpuMax;
-    private static double _windowProcBlockedMax;
+    private static double _windowProcCpuMs;
+    private static double _windowProcWallMs;
+    private static int _windowProcFrames;
+    private static double _windowProcCpuRateMax;
+    private static double _windowProcBlockedRateMax;
     private static long _windowProcMinor;
     private static long _windowProcMajor;
     private static int _windowProcSamples;
@@ -117,7 +120,7 @@ public static class AndroidFrameTimeRecorderPatches
             _tree = tree;
             _snapshotsEnabled = AndroidSettingsBridge.GetBool("preload_diag_snapshots", true);
             _gpuTimeEnabled = AndroidSettingsBridge.GetBool("preload_diag_gpu_time", true);
-            _procProbeEnabled = AndroidSettingsBridge.GetBool("preload_diag_proc_stat", true);
+            _procProbeEnabled = AndroidSettingsBridge.GetBool("preload_diag_proc_stat", false);
             if (_procProbeEnabled)
                 ProcMainThreadProbe.Start();
             MemoryProfiler.SetBaseline();
@@ -218,9 +221,8 @@ public static class AndroidFrameTimeRecorderPatches
             $"gpu={MsOrNA(_windowGpuSum, _windowMetricSamples)}ms/{FormatMs(_windowGpuMax)} " +
             $"metrics={_windowMetricSamples:N0}/{_windowFrames:N0} " +
             $"draws={Performance.GetMonitor(Performance.Monitor.RenderTotalDrawCallsInFrame):N0} prims={Performance.GetMonitor(Performance.Monitor.RenderTotalPrimitivesInFrame):N0} " +
-            $"proc_cpu={(_windowProcSamples > 0 ? $"{_windowProcCpuSum / _windowProcSamples:F2}ms/{_windowProcCpuMax:F2}ms" : "n/a")} " +
-            $"proc_blocked_max={(_windowProcSamples > 0 ? $"{_windowProcBlockedMax:F2}ms" : "n/a")} " +
-            $"proc_flt=+{_windowProcMinor:N0}/+{_windowProcMajor:N0} proc_samples={_windowProcSamples:N0}/{_windowFrames:N0} " +
+            $"proc_cpu={(_windowProcFrames > 0 ? $"{_windowProcCpuMs / _windowProcFrames:F2}ms/fr" : "n/a")} proc_cpu_max={_windowProcCpuRateMax:F2}ms/fr proc_blocked_max={_windowProcBlockedRateMax:F2}ms/fr " +
+            $"proc_flt=+{_windowProcMinor:N0}/+{_windowProcMajor:N0} proc_state={ProcMainThreadProbe.LastState} proc_covered={_windowProcFrames:N0}/{_windowFrames:N0} " +
             $"buckets[<=8]={Buckets[0]:N0}[<=12]={Buckets[1]:N0}[<=16]={Buckets[2]:N0}[<=20]={Buckets[3]:N0}" +
             $"[<=25]={Buckets[4]:N0}[<=33]={Buckets[5]:N0}[<=50]={Buckets[6]:N0}[<=100]={Buckets[7]:N0}[>100]={Buckets[8]:N0}.");
         // The game's profiler prints StaticMem/VRAM/objects/nodes/orphans/cached assets/GC generations
@@ -239,9 +241,11 @@ public static class AndroidFrameTimeRecorderPatches
         _windowGpuSum = 0.0;
         _windowGpuMax = 0.0;
         _windowMetricSamples = 0;
-        _windowProcCpuSum = 0.0;
-        _windowProcCpuMax = 0.0;
-        _windowProcBlockedMax = 0.0;
+        _windowProcCpuMs = 0.0;
+        _windowProcWallMs = 0.0;
+        _windowProcFrames = 0;
+        _windowProcCpuRateMax = 0.0;
+        _windowProcBlockedRateMax = 0.0;
         _windowProcMinor = 0L;
         _windowProcMajor = 0L;
         _windowProcSamples = 0;
@@ -299,28 +303,32 @@ public static class AndroidFrameTimeRecorderPatches
     // from a single sample.
     private static void SampleProcTime(double frameMs)
     {
-        _lastProcDelta = default;
         if (!_procProbeEnabled)
             return;
-        ProcMainThreadProbe.Delta delta = ProcMainThreadProbe.NextFrameDelta(frameMs);
+        ProcMainThreadProbe.Delta delta = ProcMainThreadProbe.SampleFrame(frameMs, ProcSampleEveryFrames);
         if (!delta.Valid)
             return;
         _lastProcDelta = delta;
         _windowProcSamples++;
-        _windowProcCpuSum += delta.CpuMs;
+        _windowProcCpuMs += delta.CpuMs;
+        _windowProcWallMs += delta.WallMs;
+        _windowProcFrames += delta.Frames;
         _windowProcMinor += delta.MinorFaults;
         _windowProcMajor += delta.MajorFaults;
-        if (delta.CpuMs > _windowProcCpuMax)
-            _windowProcCpuMax = delta.CpuMs;
-        if (delta.BlockedMs > _windowProcBlockedMax)
-            _windowProcBlockedMax = delta.BlockedMs;
+        if (delta.CpuMsPerFrame > _windowProcCpuRateMax)
+            _windowProcCpuRateMax = delta.CpuMsPerFrame;
+        if (delta.BlockedMsPerFrame > _windowProcBlockedRateMax)
+            _windowProcBlockedRateMax = delta.BlockedMsPerFrame;
     }
 
+    // Rates are per frame over the sampling interval, which is what belongs next to the frame's own ms.
+    // `state` is the thread's proc state at the sample instant: R running, S sleeping (waiting on a
+    // scheduler/condition), D in uninterruptible io - that last one is the page-fault/io signature.
     private static string FormatProcDelta(ProcMainThreadProbe.Delta delta)
     {
         if (!delta.Valid)
             return "cpu=n/a blocked=n/a flt=n/a";
-        return $"cpu={delta.CpuMs:F2}ms blocked={delta.BlockedMs:F2}ms flt=+{delta.MinorFaults}/{delta.MajorFaults}";
+        return $"cpu={delta.CpuMsPerFrame:F2}ms/fr blocked={delta.BlockedMsPerFrame:F2}ms/fr state={delta.State} flt=+{delta.MinorFaults}/{delta.MajorFaults} over {delta.Frames}fr";
     }
 
     // GPU timestamp queries cost frame time, so measurement is opt-in and enabled once, on the first

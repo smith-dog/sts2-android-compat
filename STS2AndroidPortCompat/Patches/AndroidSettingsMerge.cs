@@ -35,6 +35,7 @@ public static class AndroidSettingsMerge
         // exit (observed 2026-10-09: preload_diag_snapshots vanished 79->78 keys mid-task).
         "preload_diag_snapshots",
         "preload_diag_gpu_time",
+        "preload_diag_proc_stat",
         "preload_card_art_warmup_mode",
         "android_render_msaa_2d",
         "android_render_msaa_3d",

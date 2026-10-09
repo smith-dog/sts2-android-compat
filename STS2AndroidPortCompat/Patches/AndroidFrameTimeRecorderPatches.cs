@@ -5,6 +5,7 @@ using MegaCrit.Sts2.Core.AutoSlay;
 using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Runs;
 using STS2Mobile.Android;
+using STS2Mobile.DevTools;
 
 namespace STS2Mobile.Patches;
 
@@ -77,6 +78,19 @@ public static class AndroidFrameTimeRecorderPatches
     private static double _lastSetupMs = -1.0;
     private static double _lastGpuMs = -1.0;
 
+    // /proc deltas answer the half the engine cannot see: RenderingServer's times exclude _process and
+    // every other subsystem, so a 0.7s main-thread frame reads as "free" on all three engine metrics.
+    // cpu≈frame means it was executing (script/shader compile/Spine); high blocked with major faults
+    // means it was waiting on swap-in under this device's memory pressure.
+    private static bool _procProbeEnabled;
+    private static ProcMainThreadProbe.Delta _lastProcDelta;
+    private static double _windowProcCpuSum;
+    private static double _windowProcCpuMax;
+    private static double _windowProcBlockedMax;
+    private static long _windowProcMinor;
+    private static long _windowProcMajor;
+    private static int _windowProcSamples;
+
     public static void Apply(Harmony harmony)
     {
         PatchHelper.Patch(harmony, typeof(NGame), "_Ready",
@@ -103,8 +117,11 @@ public static class AndroidFrameTimeRecorderPatches
             _tree = tree;
             _snapshotsEnabled = AndroidSettingsBridge.GetBool("preload_diag_snapshots", true);
             _gpuTimeEnabled = AndroidSettingsBridge.GetBool("preload_diag_gpu_time", true);
+            _procProbeEnabled = AndroidSettingsBridge.GetBool("preload_diag_proc_stat", true);
+            if (_procProbeEnabled)
+                ProcMainThreadProbe.Start();
             MemoryProfiler.SetBaseline();
-            PatchHelper.Log($"[FrameDiag] recorder started: first window={FirstWindowFrames} frames then {WindowFrames} frames, slow>{SlowMilliseconds}ms, stall>{StallMilliseconds}ms, snapshots={(_snapshotsEnabled ? "on" : "off")}, gpu_time={(_gpuTimeEnabled ? "on" : "off")}.");
+            PatchHelper.Log($"[FrameDiag] recorder started: first window={FirstWindowFrames} frames then {WindowFrames} frames, slow>{SlowMilliseconds}ms, stall>{StallMilliseconds}ms, snapshots={(_snapshotsEnabled ? "on" : "off")}, gpu_time={(_gpuTimeEnabled ? "on" : "off")}, proc_stat={(_procProbeEnabled ? "on" : "off")}.");
         }
         catch (Exception exception)
         {
@@ -144,6 +161,7 @@ public static class AndroidFrameTimeRecorderPatches
                 bucket++;
             Buckets[bucket]++;
             SampleRenderMetrics();
+            SampleProcTime(ms);
 
             if (ms > SlowMilliseconds)
                 _windowSlow++;
@@ -167,7 +185,7 @@ public static class AndroidFrameTimeRecorderPatches
                 {
                     // Metric unavailability must not break the recorder; keep raw timing only.
                 }
-                PatchHelper.Log($"[FrameDiag] stall t={nowMs} ms={ms:F1} frame={_frames:N0} phase={CurrentPhase()} setup_cpu={FormatMs(_lastSetupMs)} gpu={FormatMs(_lastGpuMs)} draws={drawCalls:N0} prims={primitives:N0} gc0={System.GC.CollectionCount(0)} gc1={System.GC.CollectionCount(1)} gc2={System.GC.CollectionCount(2)}.");
+                PatchHelper.Log($"[FrameDiag] stall t={nowMs} ms={ms:F1} frame={_frames:N0} phase={CurrentPhase()} setup_cpu={FormatMs(_lastSetupMs)} gpu={FormatMs(_lastGpuMs)} {FormatProcDelta(_lastProcDelta)} draws={drawCalls:N0} prims={primitives:N0} gc0={System.GC.CollectionCount(0)} gc1={System.GC.CollectionCount(1)} gc2={System.GC.CollectionCount(2)}.");
                 if (_snapshotsEnabled && ms > SnapshotMilliseconds && (_lastSnapshotMs == 0UL || nowMs - _lastSnapshotMs >= SnapshotThrottleMs))
                 {
                     _lastSnapshotMs = nowMs;
@@ -200,6 +218,9 @@ public static class AndroidFrameTimeRecorderPatches
             $"gpu={MsOrNA(_windowGpuSum, _windowMetricSamples)}ms/{FormatMs(_windowGpuMax)} " +
             $"metrics={_windowMetricSamples:N0}/{_windowFrames:N0} " +
             $"draws={Performance.GetMonitor(Performance.Monitor.RenderTotalDrawCallsInFrame):N0} prims={Performance.GetMonitor(Performance.Monitor.RenderTotalPrimitivesInFrame):N0} " +
+            $"proc_cpu={(_windowProcSamples > 0 ? $"{_windowProcCpuSum / _windowProcSamples:F2}ms/{_windowProcCpuMax:F2}ms" : "n/a")} " +
+            $"proc_blocked_max={(_windowProcSamples > 0 ? $"{_windowProcBlockedMax:F2}ms" : "n/a")} " +
+            $"proc_flt=+{_windowProcMinor:N0}/+{_windowProcMajor:N0} proc_samples={_windowProcSamples:N0}/{_windowFrames:N0} " +
             $"buckets[<=8]={Buckets[0]:N0}[<=12]={Buckets[1]:N0}[<=16]={Buckets[2]:N0}[<=20]={Buckets[3]:N0}" +
             $"[<=25]={Buckets[4]:N0}[<=33]={Buckets[5]:N0}[<=50]={Buckets[6]:N0}[<=100]={Buckets[7]:N0}[>100]={Buckets[8]:N0}.");
         // The game's profiler prints StaticMem/VRAM/objects/nodes/orphans/cached assets/GC generations
@@ -218,6 +239,12 @@ public static class AndroidFrameTimeRecorderPatches
         _windowGpuSum = 0.0;
         _windowGpuMax = 0.0;
         _windowMetricSamples = 0;
+        _windowProcCpuSum = 0.0;
+        _windowProcCpuMax = 0.0;
+        _windowProcBlockedMax = 0.0;
+        _windowProcMinor = 0L;
+        _windowProcMajor = 0L;
+        _windowProcSamples = 0;
         Array.Clear(Buckets, 0, Buckets.Length);
     }
 
@@ -265,6 +292,35 @@ public static class AndroidFrameTimeRecorderPatches
             if (gpuMs > _windowGpuMax)
                 _windowGpuMax = gpuMs;
         }
+    }
+
+    // One /proc read per frame. It costs a small file read (~10-30us) and allocates only the text of
+    // the stat line, which is why it is keyed and why the numbers are aggregated instead of trusted
+    // from a single sample.
+    private static void SampleProcTime(double frameMs)
+    {
+        _lastProcDelta = default;
+        if (!_procProbeEnabled)
+            return;
+        ProcMainThreadProbe.Delta delta = ProcMainThreadProbe.NextFrameDelta(frameMs);
+        if (!delta.Valid)
+            return;
+        _lastProcDelta = delta;
+        _windowProcSamples++;
+        _windowProcCpuSum += delta.CpuMs;
+        _windowProcMinor += delta.MinorFaults;
+        _windowProcMajor += delta.MajorFaults;
+        if (delta.CpuMs > _windowProcCpuMax)
+            _windowProcCpuMax = delta.CpuMs;
+        if (delta.BlockedMs > _windowProcBlockedMax)
+            _windowProcBlockedMax = delta.BlockedMs;
+    }
+
+    private static string FormatProcDelta(ProcMainThreadProbe.Delta delta)
+    {
+        if (!delta.Valid)
+            return "cpu=n/a blocked=n/a flt=n/a";
+        return $"cpu={delta.CpuMs:F2}ms blocked={delta.BlockedMs:F2}ms flt=+{delta.MinorFaults}/{delta.MajorFaults}";
     }
 
     // GPU timestamp queries cost frame time, so measurement is opt-in and enabled once, on the first

@@ -25,12 +25,14 @@ public static class ProcMainThreadProbe
 {
     private const double MsPerTick = 10.0;
 
-    // Fields after the ')' of comm: state ppid pgrp session tty_nr flags minflt cminflt majflt
-    // cmajflt utime stime
-    private const int MinFltIndex = 6;
-    private const int MajFltIndex = 8;
-    private const int UtimeIndex = 10;
-    private const int StimeIndex = 11;
+    // Fields after the ')' of comm, 0-based (verified against a live /proc/self/stat on device,
+    // 2026-10-10): state=0 ppid=1 pgrp=2 session=3 tty_nr=4 tpgid=5 flags=6 minflt=7 cminflt=8
+    // majflt=9 cmajflt=10 utime=11 stime=12. The first revision used 6/8/10/11 against a field list
+    // that had silently dropped pid and tpgid, so it read flags/cminflt/cmajflt/utime instead.
+    private const int MinFltIndex = 7;
+    private const int MajFltIndex = 9;
+    private const int UtimeIndex = 11;
+    private const int StimeIndex = 12;
 
     private const int BufferSize = 1024;
     private static readonly byte[] Buffer = new byte[BufferSize];
@@ -212,7 +214,14 @@ public static class ProcMainThreadProbe
                 digits = true;
             }
             if (!digits)
+            {
+                // The state field (index 0) is a letter, not a number; advancing here is mandatory —
+                // a bare `continue` re-read the same byte forever and spun one core at 100% (the
+                // 2026-10-10 startup hang, hit on the very first read because Start() runs before the
+                // "recorder started" log line).
+                position++;
                 continue;
+            }
             if (negative)
                 value = -value;
 

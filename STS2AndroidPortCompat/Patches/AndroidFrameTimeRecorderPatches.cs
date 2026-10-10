@@ -118,8 +118,15 @@ public static class AndroidFrameTimeRecorderPatches
             tree.Connect(SceneTree.SignalName.ProcessFrame, _frameCallable);
             _started = true;
             _tree = tree;
-            _snapshotsEnabled = AndroidSettingsBridge.GetBool("preload_diag_snapshots", true);
-            _gpuTimeEnabled = AndroidSettingsBridge.GetBool("preload_diag_gpu_time", true);
+            // Default OFF (2026-10-10, TASK-051 F117): the full scene-tree walk fires every window and
+            // on every >=150ms frame; with the diag keys stripped from settings.save by a pre-whitelist
+            // DLL, the true fallback made the walk run uninvited (510ms stall coincided with it).
+            // Diagnostics must never cost the player anything unless explicitly enabled.
+            _snapshotsEnabled = AndroidSettingsBridge.GetBool("preload_diag_snapshots", false);
+            // Default OFF (2026-10-10, TASK-051 F117): the every-frame GPU timestamp queries measurably
+            // cost frame time (clean-DLL A/B: identical functional code without the recorder felt
+            // smooth where DIAG rounds felt laggy), so measurement is opt-in via settings.
+            _gpuTimeEnabled = AndroidSettingsBridge.GetBool("preload_diag_gpu_time", false);
             _procProbeEnabled = AndroidSettingsBridge.GetBool("preload_diag_proc_stat", false);
             if (_procProbeEnabled)
                 ProcMainThreadProbe.Start();

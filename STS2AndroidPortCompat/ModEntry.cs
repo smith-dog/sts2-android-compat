@@ -195,6 +195,11 @@ public static class ModEntry
         // changes the scene (mounts an extracted VFX and flips one property per block) to attribute a
         // frame cost to a named resource. Stays off unless preload_diag_vfx_isolate is set.
         ApplyPatchGroup("VFX isolate ladder probe", () => STS2Mobile.DevTools.VfxIsolateProbe.Apply(_harmony));
+        // Third separate unit: ablating one knob at a time inside the live fight. The menu ladder proved the
+        // extracted creature scenes draw there yet cost only the menu floor (and mounting Spine scenes
+        // aborted the process), so the centipede's 29-49 ms bill has to be attributed where it happens.
+        // Stays off unless preload_diag_combat_ablate is set.
+        ApplyPatchGroup("Combat ablation ladder probe", () => STS2Mobile.DevTools.CombatAblationProbe.Apply(_harmony));
 #else
         // AndroidFrameTimeRecorderPatches (FrameDiag window/stall logging) is
         // diagnostics-only and stays unregistered in normal builds. Build the

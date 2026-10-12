@@ -12,12 +12,15 @@ namespace STS2Mobile.DevTools;
 // identically zero - and price it per block, so a heavy encounter can be attributed to a named resource
 // instead of "the fight is heavy".
 //
-// It is not VFX-only any more: the centipede round showed the candidate cost can sit in the creature
-// itself (his suspicion: the feelers), and creature scenes carry no GPU particles at all - vfx_decimillipede_rocks
-// came back nodes=40 particle_systems=0, which the first version of this ladder could not price. So the
-// variant family is now "one drawing component at a time": mount the scene, then hide every root child
-// except one (solo). Component = a child of the scene root that has a CanvasItem in its subtree, which is
-// how these scenes are authored (body / legs / feelers / glow as siblings).
+// It is not VFX-particle-only any more: the centipede round showed the candidate cost can sit in static or
+// skeletal art - vfx_decimillipede_rocks came back nodes=40 particle_systems=0, which the first version of
+// this ladder could not price at all. So the variant family is "one drawing component at a time": mount the
+// scene, then hide every root child except one (solo). Component = a child of the scene root that has a
+// CanvasItem in its subtree, which is how these scenes are authored (rocks / bodies / feelers / glow as
+// siblings).
+//
+// What this unit must NOT be used for: creature scenes. See the refusal in ResolveScenes - mounting
+// res://scenes/creature_visuals/* on the menu raced the skeleton's async load and aborted the process.
 //
 // Why the menu and why a per-system ladder: the slime round proved the dominant GPU cost is NOT
 // throughput. One live copy of res://scenes/vfx/vfx_slime_impact.tscn moved the menu from 16.73 ms/frame
@@ -40,11 +43,12 @@ namespace STS2Mobile.DevTools;
 public static class VfxIsolateProbe
 {
     private const string IsolateKey = "preload_diag_vfx_isolate";
+    // scenes/encounters and scenes/creature_visuals were searched here for one round and are refused again
+    // on purpose: mounting a Spine creature scene on the menu raced its own async skeleton load and killed
+    // the process (JVM fatal, see CombatAblationProbe's header). Creature attribution happens in-combat now.
     private static readonly string[] SceneSearchRoots =
     {
         "res://scenes/vfx",
-        "res://scenes/encounters",
-        "res://scenes/creature_visuals",
     };
     private const double BlockMs = 9000.0;
     private const double RespawnMs = 2800.0;   // one-shot vfx scenes self-free, so keep re-firing them
@@ -180,6 +184,13 @@ public static class VfxIsolateProbe
                 string path = raw.Trim();
                 if (!path.EndsWith(".tscn", StringComparison.OrdinalIgnoreCase))
                     continue;
+                if (path.Contains("creature_visuals", StringComparison.OrdinalIgnoreCase)
+                    || path.Contains("encounters", StringComparison.OrdinalIgnoreCase))
+                {
+                    PatchHelper.Log($"[VfxIso] {path} refused: mounting Spine creature scenes outside combat " +
+                                    "aborts the process. Use preload_diag_combat_ablate instead.");
+                    continue;
+                }
                 if (ResourceLoader.Exists(path, ""))
                     scenes.Add(path);
                 else

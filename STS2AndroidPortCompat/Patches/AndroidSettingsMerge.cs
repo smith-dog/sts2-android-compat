@@ -38,6 +38,7 @@ public static class AndroidSettingsMerge
         "preload_diag_proc_stat",
         "preload_diag_vfx_isolate",
         "preload_diag_vfx_scan",
+        "preload_diag_combat_ablate",
         "preload_card_art_warmup_mode",
         "android_render_msaa_2d",
         "android_render_msaa_3d",

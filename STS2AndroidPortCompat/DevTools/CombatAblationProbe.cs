@@ -52,6 +52,14 @@ public static class CombatAblationProbe
     private const int BaselineBlocks = 3;
     private const int PlanSeed = 20261012;
     private const int MaxNamedMatches = 6;
+    private const int MaxVisualGroups = 6;
+
+    // The freeze knob has to find a property on a native module class we have no compile-time binding for,
+    // so it tries these in order and reports which one took. fps/time_scale stop only the skeleton's own
+    // animation while leaving the node drawing; process_mode is the last resort because it also freezes
+    // child nodes (inherited), which is a different measurement.
+    private static readonly string[] FreezeProperties = { "fps", "time_scale" };
+    private static string _freezeMethod = "none";
 
     private sealed class Restoration
     {
@@ -96,6 +104,12 @@ public static class CombatAblationProbe
     private static Node _walkRoot;
     private static string _filter = "";
     private static bool _spineKnobAllowed;
+
+    // "+lean" in the gate value drops the families this fight already answered (CPU-particle amount, GPU
+    // collision - which had nothing to ablate - , slot visibility, screen readers) so one fight spends its
+    // 90 seconds on the question still open: is the skeleton cost linear per creature, and is it vertex
+    // regeneration or per-draw submission.
+    private static bool _lean;
     private static bool _running;
     private static Rid _measureViewport;
     private static bool _measuring;
@@ -134,6 +148,7 @@ public static class CombatAblationProbe
             _walkRoot = room;
             string spec = AndroidSettingsBridge.GetString(AblateKey, "");
             _spineKnobAllowed = spec.Contains("+spine", StringComparison.OrdinalIgnoreCase);
+            _lean = spec.Contains("+lean", StringComparison.OrdinalIgnoreCase);
             _filter = spec.Split('+')[0].Trim();
             if (_tree == null || string.IsNullOrEmpty(_filter))
             {
@@ -158,11 +173,12 @@ public static class CombatAblationProbe
 
             EnableRenderTimeMeasurement();
             PatchHelper.Log($"[VfxAblate] start room={room.GetType().Name} filter={_filter} " +
-                            $"knobs={knobs.Count} block_ms={BlockMs:F0} seed={PlanSeed} spine_knob={_spineKnobAllowed}");
+                            $"knobs={knobs.Count} block_ms={BlockMs:F0} seed={PlanSeed} spine_knob={_spineKnobAllowed} lean={_lean}");
             foreach (Knob knob in knobs)
                 PatchHelper.Log($"[VfxAblate] plan knob={knob.Name} kind={knob.Kind} matches={knob.Matches.Count} " +
                                 $"nodes={DescribeNodes(knob.Matches)}");
             LogCollisionCensus(knobs);
+            LogSpineProperties(knobs);
 
             foreach (int index in BuildPlan(knobs.Count))
             {
@@ -235,7 +251,8 @@ public static class CombatAblationProbe
         var collision = new Knob("gpu_collision_off", "collision");
         var slots = new Knob("slot_nodes_hidden", "slots");
         var readers = new Knob("screen_readers_hidden", "screen_readers");
-        var visuals = new Knob("spine_visuals_hidden", "visuals");
+        var frozen = new Knob("spine_anim_frozen", "freeze");
+        var perGroup = new Dictionary<string, Knob>(StringComparer.Ordinal);
 
         // Only the Spine ancestor of each anchor, never the anchor itself: the coarse "hide the body" knob has
         // to mean "hide the skeleton draws", not "hide every node the filter happened to name".
@@ -247,6 +264,31 @@ public static class CombatAblationProbe
                 visualsRoots.Add(root);
         }
 
+        // Hiding a segment blanks part of the monster for 6 s, so it stays behind the +spine opt-in.
+        if (_spineKnobAllowed)
+        {
+            foreach (Node root in visualsRoots)
+            {
+                // Group by the owner node, which is what makes the label mean something: the SpineSprite of a
+                // centipede segment is called "Visuals" and its parent is the creature visuals node.
+                string group = root.GetParent()?.GetName().ToString() ?? root.GetName().ToString();
+                if (!perGroup.TryGetValue(group, out Knob knob))
+                {
+                    if (perGroup.Count >= MaxVisualGroups)
+                    {
+                        PatchHelper.Log($"[VfxAblate] visual groups capped at {MaxVisualGroups}, group {group} not ladderred.");
+                        continue;
+                    }
+                    knob = new Knob($"spine_off_{group}", "visuals");
+                    perGroup[group] = knob;
+                }
+                knob.Matches.Add(root);
+            }
+        }
+        // The freeze knob draws everything and stops only the animation, so it is not gated behind +spine.
+        foreach (Node root in visualsRoots)
+            frozen.Matches.Add(root);
+
         foreach (Node node in Descendants(_walkRoot))
         {
             if (IsParticles(node) && (MatchesFilter(node) || InsideAny(node, visualsRoots)))
@@ -255,8 +297,6 @@ public static class CombatAblationProbe
                 if (node.GetClass().StartsWith("GPUParticles", StringComparison.OrdinalIgnoreCase))
                     collision.Matches.Add(node);
             }
-            // Any GPU system in the room counts for the collision census: the slime case was one system
-            // arming a whole-frame cost, and it was not the creature's own.
             if (node.GetClass().StartsWith("GPUParticles", StringComparison.OrdinalIgnoreCase))
                 collision.AllGpuInRoom.Add(node);
             if (node.GetClass().IndexOf("ParticlesCollision", StringComparison.OrdinalIgnoreCase) >= 0
@@ -264,19 +304,24 @@ public static class CombatAblationProbe
                 collision.CollisionNodes.Add(node);
             if (node.GetClass().IndexOf("SpineSlot", StringComparison.OrdinalIgnoreCase) >= 0 && InsideAny(node, visualsRoots))
                 slots.Matches.Add(node);
-            if (_spineKnobAllowed && visualsRoots.Contains(node))
-                visuals.Matches.Add(node);
             if (node is CanvasItem canvasItem && IsScreenReader(canvasItem))
                 readers.Matches.Add(canvasItem);
         }
         // The collision question is not scoped to the creature: the slime case was ONE system somewhere in
-        // the frame arming a whole-frame GPU cost, so this knob takes every GPU system in the room.
+        // the frame arming a whole-frame cost, so this knob takes every GPU system in the room.
         foreach (Node gpu in collision.AllGpuInRoom)
         {
             if (!collision.Matches.Contains(gpu))
                 collision.Matches.Add(gpu);
         }
-        return new List<Knob> { particles, collision, slots, readers, visuals };
+
+        var knobs = new List<Knob>();
+        if (!_lean)
+            knobs.AddRange(new[] { particles, collision, slots, readers });
+        foreach (Knob knob in perGroup.Values)
+            knobs.Add(knob);
+        knobs.Add(frozen);
+        return knobs;
     }
 
     private static List<Node> FindAnchors()
@@ -402,6 +447,7 @@ public static class CombatAblationProbe
     private static async System.Threading.Tasks.Task RunBlockAsync(Knob knob)
     {
         List<Node> targets = knob == null ? new List<Node>() : RebuildMatches(knob);
+        _freezeMethod = "none";
         int ablated = knob == null ? 0 : Apply(knob, targets);
         string label = knob == null ? "BASELINE" : knob.Name;
         PatchHelper.Log($"[VfxAblate] begin \"{label}\" matched={(knob == null ? 0 : targets.Count)} ablated={ablated}");
@@ -449,7 +495,7 @@ public static class CombatAblationProbe
         double gpuAvg = samples > 0 ? sumGpu / samples : -1.0;
         double frameAvg = frames > 0 ? sumMs / frames : 0.0;
         PatchHelper.Log($"[VfxAblate] block \"{label}\" frames={frames} wall_ms={Time.GetTicksMsec() - start:F0} " +
-                        $"matched={(knob == null ? 0 : targets.Count)} ablated={ablated} restored={Pending.Count} " +
+                        $"matched={(knob == null ? 0 : targets.Count)} ablated={ablated} restored={Pending.Count} frozen_via={_freezeMethod} " +
                         $"frame_avg_ms={frameAvg:F2} frame_max_ms={maxMs:F1} " +
                         $"gpu_avg_ms={gpuAvg:F2} gpu_max_ms={maxGpu:F2} render_cpu_avg_ms={(samples > 0 ? sumCpuRender / samples : -1):F2} " +
                         $"draws_avg={(counterSamples > 0 ? sumDraws / counterSamples : -1):F1} prims_avg={(counterSamples > 0 ? sumPrims / counterSamples : -1):F0} counters={counterSamples}/{frames}");
@@ -470,11 +516,12 @@ public static class CombatAblationProbe
     }
 
     // Re-resolve the same knob right before it is applied so a match list cannot go stale mid-fight.
+    // Matched by name, not kind: the per-segment knobs share the "visuals" kind.
     private static List<Node> RebuildMatches(Knob knob)
     {
         foreach (Knob fresh in BuildKnobs())
         {
-            if (fresh.Kind == knob.Kind)
+            if (fresh.Name == knob.Name)
                 return fresh.Matches;
         }
         return new List<Node>();
@@ -498,6 +545,10 @@ public static class CombatAblationProbe
                         Pending.Add(new Restoration(node, "amount", amount));
                         node.Set("amount", 0);
                         touched++;
+                        break;
+                    case "freeze":
+                        if (FreezeNode(node))
+                            touched++;
                         break;
                     case "collision":
                         if (PatchCollisionOff(node))
@@ -551,6 +602,100 @@ public static class CombatAblationProbe
     // same shape as the slime bug (one emitting system = a fixed multi-ms frame cost) on a surface the
     // valve cannot reach. This line answers "how many GPU systems are alive, how many of them collide, and
     // are there collision/attractor nodes in the room" without waiting for a block to infer it.
+    // Freezes the skeleton's animation while leaving every attachment drawn. Returns false when the node
+    // accepts none of the levers, which the block line reports as ablated=0 rather than as a clean result.
+    private static bool FreezeNode(Node node)
+    {
+        foreach (string property in FreezeProperties)
+        {
+            try
+            {
+                Variant current = node.Get(property);
+                if (current.VariantType != Variant.Type.Float && current.VariantType != Variant.Type.Int)
+                    continue;
+                Pending.Add(new Restoration(node, property, current));
+                node.Set(property, property == "fps" ? 1.0f : 0.0001f);
+                _freezeMethod = property;
+                return true;
+            }
+            catch
+            {
+                // The native module class simply has no such property.
+            }
+        }
+        try
+        {
+            if (node.ProcessMode != Node.ProcessModeEnum.Inherit)
+                return false;
+            Pending.Add(new Restoration(node, "process_mode", (int)node.ProcessMode));
+            node.ProcessMode = Node.ProcessModeEnum.Disabled;
+            _freezeMethod = "process_mode(children inherit too)";
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    // SpineSprite is a native module class with no compile-time binding here, so the knob cannot assume
+    // which lever exists. This line is the answer to "did the freeze knob fail because nothing is frozen,
+    // or because the class exposes no animation-speed property at all".
+    private static void LogSpineProperties(List<Knob> knobs)
+    {
+        Node target = null;
+        foreach (Knob knob in knobs)
+        {
+            if (knob.Kind != "freeze" || knob.Matches.Count == 0)
+                continue;
+            target = knob.Matches[0];
+        }
+        if (target == null)
+        {
+            PatchHelper.Log("[VfxAblate] no spine node to freeze (filter matched no Spine ancestor), freeze knob inert this fight.");
+            return;
+        }
+        var methods = new List<string>();
+        try
+        {
+            foreach (Godot.Collections.Dictionary entry in target.GetMethodList())
+            {
+                if (!entry.TryGetValue("name", out Variant name))
+                    continue;
+                methods.Add(name.AsString());
+                if (methods.Count >= 40)
+                    break;
+            }
+        }
+        catch (Exception exception)
+        {
+            methods.Add($"unavailable:{exception.GetType().Name}");
+        }
+        PatchHelper.Log($"[VfxAblate] spine_node name={target.GetName()} class={target.GetClass()} props={DescribeProperties(target)}");
+        PatchHelper.Log($"[VfxAblate] spine_methods={string.Join(",", methods)}");
+    }
+
+    private static string DescribeProperties(Node node)
+    {
+        try
+        {
+            var names = new List<string>();
+            foreach (Godot.Collections.Dictionary entry in node.GetPropertyList())
+            {
+                if (!entry.TryGetValue("name", out Variant name))
+                    continue;
+                names.Add(name.AsString());
+                if (names.Count >= 40)
+                    break;
+            }
+            return string.Join(",", names);
+        }
+        catch (Exception exception)
+        {
+            return $"unavailable:{exception.GetType().Name}";
+        }
+    }
+
     private static void LogCollisionCensus(List<Knob> knobs)
     {
         Knob collision = null;

@@ -31,16 +31,29 @@ namespace STS2Mobile.DevTools;
 // The knobs: CPU/GPU particle amount=0; GPU process-material collision_mode=0 for EVERY GPU system in the
 // room; CPU-particle collision_mode=0 as its own knob - CPU particles keep collision on the NODE, so a
 // GPU-only census proves nothing about them and the feelers are CPU systems; SpineSlot nodes hidden;
-// screen-reading-shader items hidden; and per owning creature either the sprite hidden (default, behind
-// +spine) or only its animation frozen (+lean), plus an all-roots freeze block outside lean mode. The census
-// line runs in every mode and prints collision_mode for both families, so "do the feelers collide?" is
-// answered from a number, not from which valve happens to be installed (vfx_particle_rigid_off rewrites only
-// NVfxParticleSystem._Ready, and that is a GPU-side lever anyway).
+// screen-reading-shader items hidden; and per owning creature the sprite hidden (default, behind +spine).
+// +lean swaps the skeleton family for the five levers that separate the update paths from each other:
+// spine_anim_frozen (all roots, animation time ~0), spine_process_off_all (all roots, process_mode=Disabled,
+// which also stops descendants because they inherit), spine_children_process_off (descendants Disabled, the
+// sprite itself untouched), spine_update_mode_off (the sprite stops updating its skeleton, everything keeps
+// processing), and bone_scale_off_fxnode (only the feeler bones collapse, via the game's own find_bone +
+// set_scale_x/y path). The census line runs in every mode and prints collision_mode for both families, so
+// "do the feelers collide?" is answered from a number, not from which valve happens to be installed
+// (vfx_particle_rigid_off rewrites only NVfxParticleSystem._Ready, and that is a GPU-side lever anyway).
 //
 // Units, so this is not compared against the wrong baseline: gpu_avg_ms here is a block MEAN from the
 // viewport render-time query, while the 29.46-48.63 ms in F411 were per-frame STALL readings. The
 // comparable quantity for both is "does the frame make the 16.67 ms vsync deadline": a mean of 19 ms is
 // already a 33 ms frame regime, a mean of 14.4 ms is a 16.7 ms regime.
+//
+// Why the skeleton levers run side by side now (the Round D / Round E contradiction): both stops the
+// animation, and they disagreed. process_mode=Disabled on the sprite gave a clean 60.1 fps with draws,
+// prims and visible_canvas identical to baseline; set_time_scale(0.0001) in the next fight, same
+// instrument, moved 19.70 ms to 17.32/18.38 ms only. So the bill is not "the pose changes every frame" -
+// it is per-frame work that happens whether or not the animation advances, and process_mode also removes
+// it because it switches off the whole subtree. The three new levers cut that overlap apart while drawing
+// normally: descendants-only process off (child nodes' _process), update_mode (the sprite's own skeleton
+// update), and feeler bone scale=0 (one bone's attachments).
 //
 // Safety contract: every mutation is recorded as (node, property, original) and written back before the
 // next block, on abort, and on room change. Nothing here persists to disk and nothing edits settings.
@@ -55,6 +68,19 @@ public static class CombatAblationProbe
     private const int PlanSeed = 20261012;
     private const int MaxNamedMatches = 6;
     private const int MaxVisualGroups = 6;
+    private const int MaxFeelerBones = 8;
+
+    // The feelers are the fxnode* bones (the marker nodes the skeleton exposes for them are named fxnode1..4).
+    private const string FeelerBonePrefix = "fxnode";
+
+    // Preference order for reading the update_mode enum: the first option whose label matches wins, so an
+    // explicit "disabled" beats a looser "off"/"never" wording.
+    private static readonly string[] UpdateOffNeedles = { "disabled", "manual", "never", "when_not", "none", "off" };
+
+    // Resolved at fight start from the native enum's own hint string. -1 = no non-updating option found, or
+    // the sprite is already in it, in which case there is deliberately no update_mode block.
+    private static int _updateModeOffValue = -1;
+    private static string _updateModeOffLabel = "unresolved";
 
     // The freeze knob has to find a property on a native module class we have no compile-time binding for,
     // so it tries these in order and reports which one took. fps/time_scale stop only the skeleton's own
@@ -65,7 +91,9 @@ public static class CombatAblationProbe
 
     private sealed class Restoration
     {
-        public Restoration(Node node, string property, Variant original, bool viaMethod = false)
+        // A GodotObject, not a Node: the feeler lever writes to a SpineBone, which is a plain native object
+        // owned by the skeleton rather than a node in the tree.
+        public Restoration(GodotObject node, string property, Variant original, bool viaMethod = false)
         {
             Node = node;
             Property = property;
@@ -73,7 +101,7 @@ public static class CombatAblationProbe
             ViaMethod = viaMethod;
         }
 
-        public Node Node { get; }
+        public GodotObject Node { get; }
         public string Property { get; }
         public Variant Original { get; }
 
@@ -178,13 +206,17 @@ public static class CombatAblationProbe
             }
 
             EnableRenderTimeMeasurement();
+            // Discovery BEFORE the plan is final: the update_mode option and the feeler bone names come out of
+            // the live native classes, and whether those knobs exist at all is only known after this line.
+            LogSpineProperties(knobs);
+            LogCollisionCensus();
+            knobs = BuildKnobs();
+            knobs.RemoveAll(knob => knob.Matches.Count == 0);
             PatchHelper.Log($"[VfxAblate] start room={room.GetType().Name} filter={_filter} " +
                             $"knobs={knobs.Count} block_ms={BlockMs:F0} seed={PlanSeed} spine_knob={_spineKnobAllowed} lean={_lean}");
             foreach (Knob knob in knobs)
                 PatchHelper.Log($"[VfxAblate] plan knob={knob.Name} kind={knob.Kind} matches={knob.Matches.Count} " +
                                 $"nodes={DescribeNodes(knob.Matches)}");
-            LogCollisionCensus();
-            LogSpineProperties(knobs);
 
             foreach (int index in BuildPlan(knobs.Count))
             {
@@ -259,6 +291,10 @@ public static class CombatAblationProbe
         var slots = new Knob("slot_nodes_hidden", "slots");
         var readers = new Knob("screen_readers_hidden", "screen_readers");
         var frozen = new Knob("spine_anim_frozen", "freeze");
+        var processOff = new Knob("spine_process_off_all", "process_off");
+        var childrenOff = new Knob("spine_children_process_off", "children_process");
+        var updateOff = new Knob("spine_update_mode_off", "update_off");
+        var feelers = new Knob("bone_scale_off_fxnode", "bone_scale");
         var perGroup = new Dictionary<string, Knob>(StringComparer.Ordinal);
 
         // Only the Spine ancestor of each anchor, never the anchor itself: the coarse "hide the body" knob has
@@ -271,11 +307,11 @@ public static class CombatAblationProbe
                 visualsRoots.Add(root);
         }
 
-        // One knob per owning creature, so "whose motion pays" is answerable instead of "the centipede pays".
-        // In lean mode these freeze the animation (nothing is hidden); outside lean they hide the sprite,
-        // which blanks part of the monster for 6 s and therefore stays behind the +spine opt-in.
-        bool groupHides = !_lean;
-        if (!groupHides || _spineKnobAllowed)
+        // Per owning creature, only outside lean: hide the sprite, which blanks part of the monster for 6 s
+        // and therefore stays behind the +spine opt-in. Lean does not need this axis any more - the unit
+        // price per skeleton is already measured (F449) - so its time goes to the levers that cut the
+        // per-frame update apart.
+        if (_spineKnobAllowed && !_lean)
         {
             foreach (Node root in visualsRoots)
             {
@@ -289,16 +325,26 @@ public static class CombatAblationProbe
                         PatchHelper.Log($"[VfxAblate] visual groups capped at {MaxVisualGroups}, group {group} not ladderred.");
                         continue;
                     }
-                    knob = groupHides ? new Knob($"spine_off_{group}", "visuals") : new Knob($"spine_freeze_{group}", "freeze");
+                    knob = new Knob($"spine_off_{group}", "visuals");
                     perGroup[group] = knob;
                 }
                 knob.Matches.Add(root);
             }
         }
-        if (!_lean)
+
+        // One knob per lever over the whole creature set, so the levers are comparable against each other in
+        // the SAME fight. update_mode only gets built once its non-updating option has been read off the
+        // native enum, which happens before the plan is assembled.
+        foreach (Node root in visualsRoots)
         {
-            foreach (Node root in visualsRoots)
-                frozen.Matches.Add(root);
+            frozen.Matches.Add(root);
+            if (!_lean)
+                continue;
+            processOff.Matches.Add(root);
+            childrenOff.Matches.Add(root);
+            feelers.Matches.Add(root);
+            if (_updateModeOffValue >= 0)
+                updateOff.Matches.Add(root);
         }
 
         foreach (Node node in Descendants(_walkRoot))
@@ -336,6 +382,8 @@ public static class CombatAblationProbe
         foreach (Knob knob in perGroup.Values)
             knobs.Add(knob);
         knobs.Add(frozen);
+        if (_lean)
+            knobs.AddRange(new[] { processOff, childrenOff, updateOff, feelers });
         return knobs;
     }
 
@@ -569,6 +617,26 @@ public static class CombatAblationProbe
                         if (FreezeNode(node))
                             touched++;
                         break;
+                    case "process_off":
+                        if (DisableProcess(node))
+                            touched++;
+                        break;
+                    case "children_process":
+                        // The sprite itself keeps running: this is the lever that asks whether the bill is the
+                        // skeleton update or the _process of everything parented under it.
+                        foreach (Node child in Descendants(node))
+                        {
+                            if (DisableProcess(child))
+                                touched++;
+                        }
+                        break;
+                    case "update_off":
+                        if (SetUpdateMode(node, _updateModeOffValue))
+                            touched++;
+                        break;
+                    case "bone_scale":
+                        touched += CollapseFeelerBones(node);
+                        break;
                     case "collision":
                         if (PatchCollisionOff(node))
                             touched++;
@@ -690,6 +758,288 @@ public static class CombatAblationProbe
         }
     }
 
+    // process_mode=Disabled named for what it is, instead of only being the freeze knob's fallback. Same
+    // write, but as its own measured block: it switches off the subtree too, and that overlap is exactly
+    // what Round D and Round E disagreed about. Nodes that already chose their own mode are left alone, so
+    // a hand-set Always inside the creature scene is not silently folded into the measurement.
+    private static bool DisableProcess(Node node)
+    {
+        try
+        {
+            if (node.ProcessMode != Node.ProcessModeEnum.Inherit)
+                return false;
+            Pending.Add(new Restoration(node, "process_mode", (int)node.ProcessMode));
+            node.ProcessMode = Node.ProcessModeEnum.Disabled;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    // update_mode is the sprite's own switch for how often it rebuilds the skeleton, the only lever here
+    // that can drop that work while the node and its children keep processing. Written through the module's
+    // setter, and the original is read back with get_update_mode so the restore table holds a real value.
+    private static bool SetUpdateMode(Node node, int value)
+    {
+        if (value < 0 || !(node.HasMethod("get_update_mode") && node.HasMethod("set_update_mode")))
+            return false;
+        try
+        {
+            Variant original = node.Call("get_update_mode");
+            Pending.Add(new Restoration(node, "set_update_mode", original, viaMethod: true));
+            node.Call("set_update_mode", value);
+            return true;
+        }
+        catch (Exception exception)
+        {
+            PatchHelper.Log($"[VfxAblate] set_update_mode failed on {node.GetName()}: " +
+                            $"{exception.GetType().Name} {exception.Message}");
+            return false;
+        }
+    }
+
+    // "Make one bone stop showing" is a lever the game itself uses: MegaBone.Hide() is
+    // set_scale_x(0)+set_scale_y(0), and NFakeMerchant.cs:308 hides a rug bone that way. So the feeler
+    // question is addressable without hiding the body. It only runs when the bone object exposes
+    // get_scale_x/get_scale_y - the safety contract needs the ORIGINAL, and restoring a guessed 1.0 would
+    // leave the creature deformed for the rest of the fight if a bone is authored with a non-unit scale.
+    private static int CollapseFeelerBones(Node sprite)
+    {
+        int touched = 0;
+        GodotObject skeleton;
+        try
+        {
+            skeleton = sprite.Call("get_skeleton").AsGodotObject();
+        }
+        catch (Exception exception)
+        {
+            PatchHelper.Log($"[VfxAblate] get_skeleton failed on {sprite.GetName()}: {exception.GetType().Name}");
+            return 0;
+        }
+        if (skeleton == null || !skeleton.HasMethod("find_bone"))
+            return 0;
+
+        foreach (Node marker in Descendants(sprite))
+        {
+            if (touched >= MaxFeelerBones)
+                break;
+            string boneName = FeelerBoneName(marker);
+            if (boneName == null)
+                continue;
+            GodotObject bone;
+            try
+            {
+                bone = skeleton.Call("find_bone", boneName).AsGodotObject();
+            }
+            catch
+            {
+                bone = null;
+            }
+            if (bone == null)
+            {
+                PatchHelper.Log($"[VfxAblate] bone_not_in_skeleton sprite={sprite.GetName()} bone_name={boneName}");
+                continue;
+            }
+            if (!(bone.HasMethod("get_scale_x") && bone.HasMethod("get_scale_y")
+                  && bone.HasMethod("set_scale_x") && bone.HasMethod("set_scale_y")))
+            {
+                PatchHelper.Log($"[VfxAblate] bone_scale_lever_absent bone_name={boneName} " +
+                                "(no getters, so the restore table cannot hold the original: skipped)");
+                continue;
+            }
+            try
+            {
+                Variant x = bone.Call("get_scale_x");
+                Variant y = bone.Call("get_scale_y");
+                Pending.Add(new Restoration(bone, "set_scale_x", x, viaMethod: true));
+                Pending.Add(new Restoration(bone, "set_scale_y", y, viaMethod: true));
+                bone.Call("set_scale_x", 0f);
+                bone.Call("set_scale_y", 0f);
+                touched++;
+            }
+            catch (Exception exception)
+            {
+                PatchHelper.Log($"[VfxAblate] bone collapse failed bone_name={boneName}: " +
+                                $"{exception.GetType().Name} {exception.Message}");
+            }
+        }
+        return touched;
+    }
+
+    // The skeleton's bones are only reachable from the tree through their marker nodes: a SpineBoneNode
+    // whose bone_name property says which bone it tracks. null for anything that is not a feeler marker.
+    private static string FeelerBoneName(Node node)
+    {
+        if (node.GetClass().IndexOf("SpineBoneNode", StringComparison.OrdinalIgnoreCase) < 0)
+            return null;
+        string boneName = ReadProp(node, "bone_name");
+        return boneName.IndexOf(FeelerBonePrefix, StringComparison.OrdinalIgnoreCase) < 0 ? null : boneName;
+    }
+
+    // Reads the update_mode enum's OWN labels rather than assuming which number means "stop": the enum
+    // belongs to the native module, and the wrong option would price something other than what the plan
+    // names. No matching label, or the sprite already sitting in it, means no block at all rather than a
+    // knob that changes nothing and reads like a clean negative.
+    private static void ResolveUpdateModeLever(Node sprite)
+    {
+        _updateModeOffValue = -1;
+        _updateModeOffLabel = "none";
+        double current = ReadNumericProp(sprite, "update_mode");
+        var options = new List<KeyValuePair<int, string>>();
+        string[] tokens = HintString(sprite, "update_mode").Split(',');
+        for (int i = 0; i < tokens.Length; i++)
+        {
+            string token = tokens[i].Trim();
+            if (token.Length == 0)
+                continue;
+            int index = i;
+            string label = token;
+            int colon = token.IndexOf(':');
+            if (colon > 0 && int.TryParse(token.Substring(0, colon), out int explicitIndex))
+            {
+                index = explicitIndex;
+                label = token.Substring(colon + 1).Trim();
+            }
+            options.Add(new KeyValuePair<int, string>(index, label));
+        }
+
+        var printed = new List<string>();
+        foreach (KeyValuePair<int, string> option in options)
+            printed.Add($"{option.Key}:{option.Value}");
+
+        foreach (string needle in UpdateOffNeedles)
+        {
+            bool hit = false;
+            foreach (KeyValuePair<int, string> option in options)
+            {
+                if (option.Value.IndexOf(needle, StringComparison.OrdinalIgnoreCase) < 0)
+                    continue;
+                if (option.Key == (int)current)
+                {
+                    _updateModeOffLabel = $"{option.Value}(already current, lever would be null)";
+                }
+                else
+                {
+                    _updateModeOffValue = option.Key;
+                    _updateModeOffLabel = option.Value;
+                }
+                hit = true;
+                break;
+            }
+            if (hit)
+                break;
+        }
+        PatchHelper.Log($"[VfxAblate] update_mode_probe current={(int)current} options={string.Join("|", printed)} " +
+                        $"lever_value={_updateModeOffValue} label={_updateModeOffLabel}");
+    }
+
+    // Answers "can we pin just the feelers" before any block runs: which feeler bones the tree exposes and
+    // whether the bone object gives the scale accessors the restore table needs.
+    private static void LogFeelerBones()
+    {
+        var sprites = new List<Node>();
+        foreach (Node node in Descendants(_walkRoot))
+        {
+            if (IsSpineSprite(node))
+                sprites.Add(node);
+        }
+        if (sprites.Count == 0)
+        {
+            PatchHelper.Log("[VfxAblate] feeler_bones sprites=0, the bone lever cannot run in this room.");
+            return;
+        }
+
+        var names = new List<string>();
+        var owners = new List<Node>();
+        var boneNames = new List<string>();
+        int markers = 0;
+        foreach (Node sprite in sprites)
+        {
+            foreach (Node node in Descendants(sprite))
+            {
+                string boneName = FeelerBoneName(node);
+                if (boneName == null)
+                    continue;
+                markers++;
+                if (names.Count >= MaxNamedMatches)
+                    continue;
+                names.Add($"{sprite.GetName()}/{node.GetName()}={boneName}");
+                owners.Add(sprite);
+                boneNames.Add(boneName);
+            }
+        }
+        string probe = boneNames.Count == 0 ? "no feeler marker node found" : ProbeBoneAccessors(owners[0], boneNames[0]);
+        PatchHelper.Log($"[VfxAblate] feeler_bones sprites={sprites.Count} markers={markers} " +
+                        $"names={string.Join("|", names)} probe={probe}");
+    }
+
+    private static string ProbeBoneAccessors(Node sprite, string boneName)
+    {
+        try
+        {
+            GodotObject skeleton = sprite.Call("get_skeleton").AsGodotObject();
+            if (skeleton == null)
+                return "skeleton=null";
+            if (!skeleton.HasMethod("find_bone"))
+                return "find_bone=absent";
+            GodotObject bone = skeleton.Call("find_bone", boneName).AsGodotObject();
+            if (bone == null)
+                return $"find_bone({boneName})=null";
+            return $"class={bone.GetClass()} get_scale_x={bone.HasMethod("get_scale_x")} " +
+                   $"set_scale_x={bone.HasMethod("set_scale_x")} scale_methods={DescribeMethods(bone, "scale")}";
+        }
+        catch (Exception exception)
+        {
+            return $"failed:{exception.GetType().Name} {exception.Message}";
+        }
+    }
+
+    private static string HintString(Node node, string property)
+    {
+        try
+        {
+            foreach (Godot.Collections.Dictionary entry in node.GetPropertyList())
+            {
+                if (entry.TryGetValue("name", out Variant name) && name.AsString() == property
+                    && entry.TryGetValue("hint_string", out Variant hint))
+                    return hint.AsString();
+            }
+        }
+        catch (Exception exception)
+        {
+            return $"unavailable:{exception.GetType().Name}";
+        }
+        return "";
+    }
+
+    // Method names only, filtered to the interesting ones: the native bone class can expose a lot and the
+    // line has to stay readable.
+    private static string DescribeMethods(GodotObject obj, string needle)
+    {
+        try
+        {
+            var names = new List<string>();
+            foreach (Godot.Collections.Dictionary entry in obj.GetMethodList())
+            {
+                if (!entry.TryGetValue("name", out Variant name))
+                    continue;
+                string method = name.AsString();
+                if (method.IndexOf(needle, StringComparison.OrdinalIgnoreCase) < 0)
+                    continue;
+                names.Add(method);
+                if (names.Count >= 20)
+                    break;
+            }
+            return string.Join(",", names);
+        }
+        catch (Exception exception)
+        {
+            return $"unavailable:{exception.GetType().Name}";
+        }
+    }
+
     // SpineSprite is a native module class with no compile-time binding here, so the knob cannot assume
     // which lever exists. This line is the answer to "did the freeze knob fail because nothing is frozen,
     // or because the class exposes no animation-speed property at all".
@@ -748,8 +1098,12 @@ public static class CombatAblationProbe
                 continue;
             PatchHelper.Log($"[VfxAblate] bone_node name={node.GetName()} class={node.GetClass()} " +
                             $"parent={node.GetParent()?.GetName()} props={DescribeProperties(node)}");
-            return;
+            break;
         }
+        // Both new knobs must be read out of the live classes before the plan is built: which update_mode
+        // value means "don't", and whether a bone exposes the scale accessors the restore table needs.
+        ResolveUpdateModeLever(target);
+        LogFeelerBones();
     }
 
     private static string CallSafe(Node node, string method)
@@ -788,6 +1142,7 @@ public static class CombatAblationProbe
     private static void LogCollisionCensus()
     {
         int cpu = 0, gpu = 0, gpuColliding = 0, cpuColliding = 0, collisionNodes = 0, reported = 0;
+        Node cpuSample = null;
         foreach (Node node in Descendants(_walkRoot))
         {
             string nativeClass = node.GetClass();
@@ -797,18 +1152,27 @@ public static class CombatAblationProbe
                 collisionNodes++;
             if (!IsParticles(node))
                 continue;
+            double modeValue;
             string mode;
             if (isGpu)
             {
                 gpu++;
                 mode = ReadMaterialProp(node, "collision_mode");
+                modeValue = ParseNumeric(mode);
             }
             else
             {
                 cpu++;
-                mode = ReadProp(node, "collision_mode");
+                if (cpuSample == null)
+                    cpuSample = node;
+                // 2D CPU particles have no collision at all in Godot 4: Object::get on an absent property
+                // returns nil, which stringifies to EMPTY. Comparing that against "0" counted every one of
+                // the 71 systems as colliding, so the verdict has to come from the parsed number, and the
+                // cpu_props line below is the proof of absence rather than an inference from blanks.
+                modeValue = ReadNumericProp(node, "collision_mode");
+                mode = modeValue < 0.0 ? "absent" : modeValue.ToString("F0");
             }
-            bool colliding = mode != "0" && mode != "n/a";
+            bool colliding = modeValue > 0.0;
             if (colliding)
             {
                 if (isGpu)
@@ -827,9 +1191,19 @@ public static class CombatAblationProbe
                                 $"texture={System.IO.Path.GetFileNameWithoutExtension(TexturePath(node))} parent={node.GetParent()?.GetName()}");
             }
         }
+        if (cpuSample != null)
+            PatchHelper.Log($"[VfxAblate] cpu_props name={cpuSample.GetName()} class={cpuSample.GetClass()} props={DescribeProperties(cpuSample)}");
         PatchHelper.Log($"[VfxAblate] census particles_cpu={cpu} particles_gpu={gpu} gpu_with_collision={gpuColliding} " +
                         $"cpu_with_collision={cpuColliding} collision_or_attractor_nodes={collisionNodes} " +
                         $"rigid_valve_scope=NVfxParticleSystem._Ready");
+    }
+
+    private static double ParseNumeric(string value)
+    {
+        if (double.TryParse(value, System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out double parsed))
+            return parsed;
+        return -1.0;
     }
 
     // Visual-preserving on purpose: collision_mode=0 changes nothing about how the particles look, only

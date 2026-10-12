@@ -11,6 +11,19 @@
   <PropertyGroup Condition="'$(Sts2Diag)' == 'true'">
     <DefineConstants>$(DefineConstants);STS2_DIAG</DefineConstants>
   </PropertyGroup>
+  <!-- Build flavour, second half: ModEntry registers the per-frame recorder only under STS2_DIAG, but the
+       probe classes themselves used to be compiled into every build, so a normal DLL still carried their IL.
+       DevTools/ and the recorder are now diagnostics-only, which also makes any new file dropped into
+       DevTools/ debug-only by default. The in-game inspector bridge (DevToolsHost plus the three units it
+       serves) is a shipped feature and stays in both flavours. -->
+  <ItemGroup Condition="'$(Sts2Diag)' != 'true'">
+    <Compile Remove="DevTools/**/*.cs" />
+    <Compile Include="DevTools/DevToolsHost.cs" />
+    <Compile Include="DevTools/CompanionSettingsRuntime.cs" />
+    <Compile Include="DevTools/GodotInspector.cs" />
+    <Compile Include="DevTools/ReflectionInspector.cs" />
+    <Compile Remove="Patches/AndroidFrameTimeRecorderPatches.cs" />
+  </ItemGroup>
   <ItemGroup>
     <Reference Include="0Harmony">
       <HintPath>$(CompatReferenceDir)/0Harmony.dll</HintPath>

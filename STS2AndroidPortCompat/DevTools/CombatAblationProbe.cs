@@ -32,19 +32,25 @@ namespace STS2Mobile.DevTools;
 // room; CPU-particle collision_mode=0 as its own knob - CPU particles keep collision on the NODE, so a
 // GPU-only census proves nothing about them and the feelers are CPU systems; SpineSlot nodes hidden;
 // screen-reading-shader items hidden; and per owning creature the sprite hidden (default, behind +spine).
-// +lean swaps the skeleton family for the five levers that separate the update paths from each other:
+// +lean swaps the skeleton family for the six levers that separate the update paths from each other:
 // spine_anim_frozen (all roots, animation time ~0), spine_process_off_all (all roots, process_mode=Disabled,
 // which also stops descendants because they inherit), spine_children_process_off (descendants Disabled, the
-// sprite itself untouched), spine_update_mode_off (the sprite stops updating its skeleton, everything keeps
-// processing), and bone_scale_off_fxnode (only the feeler bones collapse, via the game's own find_bone +
-// set_scale_x/y path). The census line runs in every mode and prints collision_mode for both families, so
-// "do the feelers collide?" is answered from a number, not from which valve happens to be installed
-// (vfx_particle_rigid_off rewrites only NVfxParticleSystem._Ready, and that is a GPU-side lever anyway).
+// sprite itself untouched), spine_markers_process_off (only the bone/slot markers Disabled),
+// spine_update_mode_off (the sprite stops updating its skeleton, everything keeps processing), and
+// bone_scale_off_fxnode (only the feeler bones collapse, via the game's own find_bone + set_scale_x/y path).
+// The census line runs in every mode and prints collision_mode for both families, so "do the feelers collide?"
+// is answered from a number, not from which valve happens to be installed (vfx_particle_rigid_off rewrites
+// only NVfxParticleSystem._Ready, and that is a GPU-side lever anyway).
 //
 // Units, so this is not compared against the wrong baseline: gpu_avg_ms here is a block MEAN from the
 // viewport render-time query, while the 29.46-48.63 ms in F411 were per-frame STALL readings. The
 // comparable quantity for both is "does the frame make the 16.67 ms vsync deadline": a mean of 19 ms is
 // already a 33 ms frame regime, a mean of 14.4 ms is a 16.7 ms regime.
+//
+// And that is precisely why the frame column stopped being enough: vsync makes 16.6 ms a FLOOR, so once every
+// lever reaches it the ladder can only say "both are enough", never "which is expensive" - which is what the
+// main_cpu_ms_per_frame / all_cpu_ms_per_frame columns are for. They are the reason this round re-runs levers
+// that already have their answer.
 //
 // Why the skeleton levers run side by side now (the Round D / Round E contradiction): both stops the
 // animation, and they disagreed. process_mode=Disabled on the sprite gave a clean 60.1 fps with draws,
@@ -64,7 +70,10 @@ public static class CombatAblationProbe
     private const double RestoreGapMs = 700.0;
     private const double WaitForAnchorsMaxSec = 180.0;
     private const int BlocksPerKnob = 2;
-    private const int BaselineBlocks = 3;
+    // Two, not three: with six skeleton levers the plan is 14 blocks (~94 s), which is what one encounter
+    // gives, and the no-ablation population is already large because a knob that cannot fire (ablated=0)
+    // measures baseline by construction.
+    private const int BaselineBlocks = 2;
     private const int PlanSeed = 20261012;
     private const int MaxNamedMatches = 6;
     private const int MaxVisualGroups = 6;
@@ -147,6 +156,7 @@ public static class CombatAblationProbe
     private static bool _running;
     private static Rid _measureViewport;
     private static bool _measuring;
+    private static int _mainThreadTid;
     private static readonly List<Restoration> Pending = new List<Restoration>();
 
     public static void Apply(Harmony harmony)
@@ -293,6 +303,7 @@ public static class CombatAblationProbe
         var frozen = new Knob("spine_anim_frozen", "freeze");
         var processOff = new Knob("spine_process_off_all", "process_off");
         var childrenOff = new Knob("spine_children_process_off", "children_process");
+        var markersOff = new Knob("spine_markers_process_off", "markers_process");
         var updateOff = new Knob("spine_update_mode_off", "update_off");
         var feelers = new Knob("bone_scale_off_fxnode", "bone_scale");
         var perGroup = new Dictionary<string, Knob>(StringComparer.Ordinal);
@@ -342,6 +353,7 @@ public static class CombatAblationProbe
                 continue;
             processOff.Matches.Add(root);
             childrenOff.Matches.Add(root);
+            markersOff.Matches.Add(root);
             feelers.Matches.Add(root);
             if (_updateModeOffValue >= 0)
                 updateOff.Matches.Add(root);
@@ -383,7 +395,7 @@ public static class CombatAblationProbe
             knobs.Add(knob);
         knobs.Add(frozen);
         if (_lean)
-            knobs.AddRange(new[] { processOff, childrenOff, updateOff, feelers });
+            knobs.AddRange(new[] { processOff, childrenOff, markersOff, updateOff, feelers });
         return knobs;
     }
 
@@ -442,6 +454,15 @@ public static class CombatAblationProbe
     }
 
     private static bool IsSpineSprite(Node node) => node.GetClass().IndexOf("SpineSprite", StringComparison.OrdinalIgnoreCase) >= 0;
+
+    // The skeleton's per-frame bookkeeping clients: each marker copies one bone's transform every frame, and
+    // none of them draws geometry (hiding 11 moved neither draws nor primitives).
+    private static bool IsSpineMarker(Node node)
+    {
+        string nativeClass = node.GetClass();
+        return nativeClass.IndexOf("SpineBoneNode", StringComparison.OrdinalIgnoreCase) >= 0
+               || nativeClass.IndexOf("SpineSlotNode", StringComparison.OrdinalIgnoreCase) >= 0;
+    }
 
     private static bool InsideAny(Node node, HashSet<Node> roots)
     {
@@ -519,6 +540,12 @@ public static class CombatAblationProbe
         string label = knob == null ? "BASELINE" : knob.Name;
         PatchHelper.Log($"[VfxAblate] begin \"{label}\" matched={(knob == null ? 0 : targets.Count)} ablated={ablated}");
 
+        // Two procfs reads per block (here and at the end), never one per frame. The frame column saturates at
+        // the 16.6 ms vsync floor now that every lever reaches it, so only a CPU-time ruler can still rank the
+        // halves - and a per-frame file operation on the wrong thread is exactly what this project's original
+        // combat spike turned out to be (the render thread fsync'ing the engine log).
+        (double mainStart, double allStart) = ReadCpuMillis();
+
         double start = Time.GetTicksMsec();
         double previousTick = start;
         double sumMs = 0.0, maxMs = 0.0, sumGpu = 0.0, maxGpu = 0.0, sumCpuRender = 0.0;
@@ -559,12 +586,16 @@ public static class CombatAblationProbe
             }
         }
 
+        (double mainEnd, double allEnd) = ReadCpuMillis();
+        double mainPerFrame = mainStart >= 0.0 && mainEnd >= mainStart && frames > 0 ? (mainEnd - mainStart) / frames : -1.0;
+        double allPerFrame = allStart >= 0.0 && allEnd >= allStart && frames > 0 ? (allEnd - allStart) / frames : -1.0;
         double gpuAvg = samples > 0 ? sumGpu / samples : -1.0;
         double frameAvg = frames > 0 ? sumMs / frames : 0.0;
         PatchHelper.Log($"[VfxAblate] block \"{label}\" frames={frames} wall_ms={Time.GetTicksMsec() - start:F0} " +
                         $"matched={(knob == null ? 0 : targets.Count)} ablated={ablated} restored={Pending.Count} frozen_via={_freezeMethod} " +
                         $"frame_avg_ms={frameAvg:F2} frame_max_ms={maxMs:F1} " +
                         $"gpu_avg_ms={gpuAvg:F2} gpu_max_ms={maxGpu:F2} render_cpu_avg_ms={(samples > 0 ? sumCpuRender / samples : -1):F2} " +
+                        $"main_cpu_ms_per_frame={mainPerFrame:F3} all_cpu_ms_per_frame={allPerFrame:F3} " +
                         $"draws_avg={(counterSamples > 0 ? sumDraws / counterSamples : -1):F1} prims_avg={(counterSamples > 0 ? sumPrims / counterSamples : -1):F0} counters={counterSamples}/{frames}");
         // The cross-check that this block really drew less: without it a flat reading could equally mean
         // "the knob is cheap" or "the knob never took effect".
@@ -627,6 +658,17 @@ public static class CombatAblationProbe
                         foreach (Node child in Descendants(node))
                         {
                             if (DisableProcess(child))
+                                touched++;
+                        }
+                        break;
+                    case "markers_process":
+                        // Bone/slot markers only - they draw nothing (hiding 11 of them moved no counter), so if
+                        // THIS reaches the vsync floor the removable cost is scoped to something that cannot
+                        // change the picture by itself. Children-off reaching the floor does not say that:
+                        // the subtree also holds the particle systems and the creature's own driver nodes.
+                        foreach (Node child in Descendants(node))
+                        {
+                            if (IsSpineMarker(child) && DisableProcess(child))
                                 touched++;
                         }
                         break;
@@ -870,11 +912,23 @@ public static class CombatAblationProbe
 
     // The skeleton's bones are only reachable from the tree through their marker nodes: a SpineBoneNode
     // whose bone_name property says which bone it tracks. null for anything that is not a feeler marker.
+    //
+    // The match is on the BONE name, not the node name, on purpose. Last round the filter on bone_name found
+    // 0 markers while a marker NAMED fxnode1 existed, and the honest response is not to start collapsing by
+    // node name: if fxnode1 tracks the bone "root", collapsing it would blank the whole creature instead of
+    // its feelers. So the naming is dumped (bone_marker_names) and only an empty bone_name falls back to the
+    // node's own name.
     private static string FeelerBoneName(Node node)
     {
         if (node.GetClass().IndexOf("SpineBoneNode", StringComparison.OrdinalIgnoreCase) < 0)
             return null;
         string boneName = ReadProp(node, "bone_name");
+        if (boneName == "n/a")
+            boneName = "";
+        if (boneName.Length == 0)
+            return node.GetName().ToString().IndexOf(FeelerBonePrefix, StringComparison.OrdinalIgnoreCase) >= 0
+                ? node.GetName().ToString()
+                : null;
         return boneName.IndexOf(FeelerBonePrefix, StringComparison.OrdinalIgnoreCase) < 0 ? null : boneName;
     }
 
@@ -954,15 +1008,23 @@ public static class CombatAblationProbe
         var names = new List<string>();
         var owners = new List<Node>();
         var boneNames = new List<string>();
-        int markers = 0;
+        var markerSample = new List<string>();
+        int feelers = 0, boneMarkers = 0;
         foreach (Node sprite in sprites)
         {
             foreach (Node node in Descendants(sprite))
             {
+                if (node.GetClass().IndexOf("SpineBoneNode", StringComparison.OrdinalIgnoreCase) < 0)
+                    continue;
+                boneMarkers++;
+                // The node NAME and the bone it tracks are two different strings, and only the second one is
+                // what find_bone wants - so print both, and let the next round name the feelers correctly.
+                if (markerSample.Count < 20)
+                    markerSample.Add($"{node.GetName()}={ReadProp(node, "bone_name")}");
                 string boneName = FeelerBoneName(node);
                 if (boneName == null)
                     continue;
-                markers++;
+                feelers++;
                 if (names.Count >= MaxNamedMatches)
                     continue;
                 names.Add($"{sprite.GetName()}/{node.GetName()}={boneName}");
@@ -971,8 +1033,9 @@ public static class CombatAblationProbe
             }
         }
         string probe = boneNames.Count == 0 ? "no feeler marker node found" : ProbeBoneAccessors(owners[0], boneNames[0]);
-        PatchHelper.Log($"[VfxAblate] feeler_bones sprites={sprites.Count} markers={markers} " +
-                        $"names={string.Join("|", names)} probe={probe}");
+        PatchHelper.Log($"[VfxAblate] feeler_bones sprites={sprites.Count} bone_markers={boneMarkers} feelers={feelers} " +
+                        $"feelers_sample={string.Join("|", names)} probe={probe}");
+        PatchHelper.Log($"[VfxAblate] bone_marker_names {string.Join("|", markerSample)}");
     }
 
     private static string ProbeBoneAccessors(Node sprite, string boneName)
@@ -1310,6 +1373,43 @@ public static class CombatAblationProbe
         double until = Time.GetTicksMsec() + ms;
         while (Time.GetTicksMsec() < until)
             await _tree.ToSignal(_tree, SceneTree.SignalName.ProcessFrame);
+    }
+
+    // Main-thread CPU milliseconds, read from procfs. The main thread is the one wanted here because that is
+    // where Godot runs node _process and where the skeleton updates; the process-wide number comes along so a
+    // gain that shows up only in `all` can be seen for what it is (another thread). The main thread's tid
+    // equals the pid on Linux, so no thread enumeration is needed.
+    private static (double Main, double All) ReadCpuMillis()
+    {
+        try
+        {
+            if (_mainThreadTid == 0)
+                _mainThreadTid = System.Diagnostics.Process.GetCurrentProcess().Id;
+            double main = ParseCpuMillis(System.IO.File.ReadAllText($"/proc/self/task/{_mainThreadTid}/stat"));
+            double all = ParseCpuMillis(System.IO.File.ReadAllText("/proc/self/stat"));
+            return (main, all);
+        }
+        catch
+        {
+            return (-1.0, -1.0);
+        }
+    }
+
+    // utime+stime, in clock ticks (USER_HZ=100 here, so one tick = 10 ms: a 6 s block loses at most one tick,
+    // ~0.03 ms per frame - a resolution the frame column cannot offer at all, since it is pinned at 16.6).
+    // The comm field is parenthesised and may itself contain spaces and parentheses, so the split starts
+    // after the LAST ')'; from there state is field 0, utime is 11 and stime is 12.
+    private static double ParseCpuMillis(string stat)
+    {
+        int close = stat.LastIndexOf(')');
+        if (close < 0)
+            return -1.0;
+        string[] fields = stat.Substring(close + 1).Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (fields.Length < 13)
+            return -1.0;
+        if (!long.TryParse(fields[11], out long utime) || !long.TryParse(fields[12], out long stime))
+            return -1.0;
+        return (utime + stime) * 10.0;
     }
 
     private static (double Gpu, double Cpu, bool Ok) ReadRenderTimes()

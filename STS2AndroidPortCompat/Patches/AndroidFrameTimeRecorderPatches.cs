@@ -62,6 +62,7 @@ public static class AndroidFrameTimeRecorderPatches
     // every other gate). A gpu_time round therefore carries that overhead in its absolute ms; the
     // act-vs-act comparison inside one round stays valid because the overhead is constant.
     private static bool _gpuTimeEnabled;
+    private static bool _vfxScanEnabled;
     private static bool _measureRequested;
     private static SceneTree _tree;
     private static Rid _measureViewport;
@@ -127,6 +128,10 @@ public static class AndroidFrameTimeRecorderPatches
             // cost frame time (clean-DLL A/B: identical functional code without the recorder felt
             // smooth where DIAG rounds felt laggy), so measurement is opt-in via settings.
             _gpuTimeEnabled = AndroidSettingsBridge.GetBool("preload_diag_gpu_time", false);
+            // Default OFF on purpose (same rule as the two above): the tree walk is our own lean scan,
+            // but a stall over 35 ms of GPU time also saves the actual framebuffer, and a readback is
+            // not free. Opt in per round with preload_diag_vfx_scan.
+            _vfxScanEnabled = AndroidSettingsBridge.GetBool("preload_diag_vfx_scan", false);
             _procProbeEnabled = AndroidSettingsBridge.GetBool("preload_diag_proc_stat", false);
             if (_procProbeEnabled)
                 ProcMainThreadProbe.Start();
@@ -196,6 +201,10 @@ public static class AndroidFrameTimeRecorderPatches
                     // Metric unavailability must not break the recorder; keep raw timing only.
                 }
                 PatchHelper.Log($"[FrameDiag] stall t={nowMs} ms={ms:F1} frame={_frames:N0} phase={CurrentPhase()} setup_cpu={FormatMs(_lastSetupMs)} gpu={FormatMs(_lastGpuMs)} {FormatProcDelta(_lastProcDelta)} draws={drawCalls:N0} prims={primitives:N0} gc0={System.GC.CollectionCount(0)} gc1={System.GC.CollectionCount(1)} gc2={System.GC.CollectionCount(2)}.");
+                // Composition of the frame that actually cost the time: which shaders/effects/lights are
+                // alive AND visible right now. The timing row says how long, this says what was on screen.
+                if (_vfxScanEnabled)
+                    STS2Mobile.DevTools.VfxTreeScanProbe.ScanAndLog("stall", _frames, ms, _lastGpuMs, CurrentPhase(), _tree);
                 if (_snapshotsEnabled && ms > SnapshotMilliseconds && (_lastSnapshotMs == 0UL || nowMs - _lastSnapshotMs >= SnapshotThrottleMs))
                 {
                     _lastSnapshotMs = nowMs;
@@ -232,6 +241,11 @@ public static class AndroidFrameTimeRecorderPatches
             $"proc_flt=+{_windowProcMinor:N0}/+{_windowProcMajor:N0} proc_state={ProcMainThreadProbe.LastState} proc_covered={_windowProcFrames:N0}/{_windowFrames:N0} " +
             $"buckets[<=8]={Buckets[0]:N0}[<=12]={Buckets[1]:N0}[<=16]={Buckets[2]:N0}[<=20]={Buckets[3]:N0}" +
             $"[<=25]={Buckets[4]:N0}[<=33]={Buckets[5]:N0}[<=50]={Buckets[6]:N0}[<=100]={Buckets[7]:N0}[>100]={Buckets[8]:N0}.");
+        // Steady-state attribution: a centipede fight sits at ~30 fps, i.e. 33 ms frames - under the
+        // >50 ms stall threshold, so stall-only scanning would never see the cost the player is reporting.
+        // The scan throttles itself (3 s), so once per window is cheap and stays opt-in.
+        if (_vfxScanEnabled)
+            STS2Mobile.DevTools.VfxTreeScanProbe.ScanAndLog("window", _frames, average, _windowMetricSamples > 0 ? _windowGpuSum / _windowMetricSamples : -1.0, CurrentPhase(), _tree);
         // The game's profiler prints StaticMem/VRAM/objects/nodes/orphans/cached assets/GC generations
         // against the startup baseline and against the previous snapshot.
         if (_snapshotsEnabled)

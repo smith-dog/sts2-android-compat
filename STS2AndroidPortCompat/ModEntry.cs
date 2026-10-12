@@ -191,6 +191,10 @@ public static class ModEntry
         // rebuild: settings key preload_vfx_pool_scope=stock.
 #if STS2_DIAG
         ApplyPatchGroup("Android frame time recorder", () => AndroidFrameTimeRecorderPatches.Apply(_harmony));
+        // Separate unit from the recorder on purpose: the recorder only measures frames, while this one
+        // changes the scene (mounts an extracted VFX and flips one property per block) to attribute a
+        // frame cost to a named resource. Stays off unless preload_diag_vfx_isolate is set.
+        ApplyPatchGroup("VFX isolate ladder probe", () => STS2Mobile.DevTools.VfxIsolateProbe.Apply(_harmony));
 #else
         // AndroidFrameTimeRecorderPatches (FrameDiag window/stall logging) is
         // diagnostics-only and stays unregistered in normal builds. Build the

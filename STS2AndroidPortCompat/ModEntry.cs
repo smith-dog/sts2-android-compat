@@ -21,6 +21,18 @@ public static class ModEntry
     private static bool _applied;
     private static Harmony _harmony;
 
+    // Swappy asks a replaceable provider for every Vulkan entry point it uses, once, when the first
+    // swapchain is created.  Reaching that seam means running before Godot's renderer does, which in
+    // this assembly is the module initializer: on device, InitializeGodotSharp below is never called
+    // for the full compat pack, and Apply() already runs after the swapchain exists.
+    [System.Runtime.CompilerServices.ModuleInitializer]
+    internal static void InitializeModule()
+    {
+#if STS2_DIAG
+        STS2Mobile.DevTools.SwappySwapchainCapture.Install("module_initializer");
+#endif
+    }
+
     // Godot's StringName debug check aborts the process with "BUG: Unreferenced
     // static string to 0" when a C#-created StringName wrapper is collected
     // while the native side still uses the name (observed 2026-10-03 for
@@ -124,6 +136,8 @@ public static class ModEntry
         });
 
         ApplyPatchGroup("Android ambient particle safety", () => AndroidParticlePreprocessPatches.Apply(_harmony));
+
+        ApplyPatchGroup("Android vfx rigid particle collision", () => AndroidVfxRigidCollisionPatches.Apply(_harmony));
 
         ApplyPatchGroup("Mobile layout/input patches", () =>
         {

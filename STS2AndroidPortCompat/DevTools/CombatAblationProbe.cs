@@ -72,6 +72,11 @@ public static class CombatAblationProbe
 
     private static SceneTree _tree;
     private static Node _room;
+
+    // Match targets are looked for under the combat room; if the room holds none of them (the visuals can be
+    // parented above the room node), the walk falls back to the tree root so one fight is not wasted. The
+    // fallback is logged, because ablating from the root can also reach UI nodes.
+    private static Node _walkRoot;
     private static string _filter = "";
     private static bool _spineKnobAllowed;
     private static bool _running;
@@ -109,6 +114,7 @@ public static class CombatAblationProbe
         {
             _tree = room.GetTree();
             _room = room;
+            _walkRoot = room;
             string spec = AndroidSettingsBridge.GetString(AblateKey, "");
             _spineKnobAllowed = spec.Contains("+spine", StringComparison.OrdinalIgnoreCase);
             _filter = spec.Split('+')[0].Trim();
@@ -164,24 +170,45 @@ public static class CombatAblationProbe
     // once at the start would silently stop covering the systems that matter.
     private static async System.Threading.Tasks.Task<List<Knob>> WaitForKnobsAsync()
     {
-        double deadline = Time.GetTicksMsec() + WaitForAnchorsMaxSec * 1000.0;
+        double start = Time.GetTicksMsec();
+        double deadline = start + WaitForAnchorsMaxSec * 1000.0;
+        bool widened = false;
         while (true)
         {
             await _tree.ToSignal(_tree, SceneTree.SignalName.ProcessFrame);
             if (!GodotObject.IsInstanceValid(_room))
                 return null;
             List<Knob> knobs = BuildKnobs();
-            bool any = false;
-            foreach (Knob knob in knobs)
-            {
-                if (knob.Matches.Count > 0)
-                    any = true;
-            }
-            if (any)
+            if (AnyMatch(knobs))
                 return knobs;
+            // The room may simply not be the parent of the visuals. Give it 10 s to build, then check the
+            // tree root once and stay there only if that is where the matches actually live.
+            if (!widened && Time.GetTicksMsec() > start + 10000.0)
+            {
+                widened = true;
+                _walkRoot = _tree.Root;
+                List<Knob> wide = BuildKnobs();
+                if (AnyMatch(wide))
+                {
+                    PatchHelper.Log("[VfxAblate] no match under NCombatRoom after 10s, widened the walk to the " +
+                                    "tree root (ablating from there can also reach UI items).");
+                    return wide;
+                }
+                _walkRoot = _room;
+            }
             if (Time.GetTicksMsec() >= deadline)
                 return knobs;
         }
+    }
+
+    private static bool AnyMatch(List<Knob> knobs)
+    {
+        foreach (Knob knob in knobs)
+        {
+            if (knob.Matches.Count > 0)
+                return true;
+        }
+        return false;
     }
 
     private static List<Knob> BuildKnobs()
@@ -200,7 +227,7 @@ public static class CombatAblationProbe
                 visualsRoots.Add(root);
         }
 
-        foreach (Node node in Descendants(_room))
+        foreach (Node node in Descendants(_walkRoot))
         {
             if (IsParticles(node) && (MatchesFilter(node) || InsideAny(node, visualsRoots)))
                 particles.Matches.Add(node);
@@ -217,7 +244,7 @@ public static class CombatAblationProbe
     private static List<Node> FindAnchors()
     {
         var found = new List<Node>();
-        foreach (Node node in Descendants(_room))
+        foreach (Node node in Descendants(_walkRoot))
         {
             if (MatchesFilter(node))
                 found.Add(node);
@@ -257,7 +284,7 @@ public static class CombatAblationProbe
     private static Node VisualRootOf(Node node)
     {
         Node current = node;
-        while (current != null && GodotObject.IsInstanceValid(current) && !ReferenceEquals(current, _room))
+        while (current != null && GodotObject.IsInstanceValid(current) && !ReferenceEquals(current, _walkRoot))
         {
             if (current.GetClass().IndexOf("Spine", StringComparison.OrdinalIgnoreCase) >= 0)
                 return current;
@@ -273,7 +300,7 @@ public static class CombatAblationProbe
         {
             if (roots.Contains(current))
                 return true;
-            if (ReferenceEquals(current, _room))
+            if (ReferenceEquals(current, _walkRoot))
                 return false;
             current = current.GetParent();
         }
@@ -481,7 +508,7 @@ public static class CombatAblationProbe
     private static string DescribeRoom()
     {
         int nodes = 0, particles = 0, spineSlots = 0;
-        foreach (Node node in Descendants(_room))
+        foreach (Node node in Descendants(_walkRoot))
         {
             nodes++;
             if (IsParticles(node))

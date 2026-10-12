@@ -219,20 +219,39 @@ public static class RunScopedPreloadPatches
         return AndroidSettingsBridge.GetBool("preload_act_unpin_previous", true);
     }
 
+    // Every path this unit contributes goes through here. The model properties are name conventions
+    // (card overlays, monster spine skel data), and this build's pck does not contain all of them -
+    // an unverified path handed to the game's loading session costs a threaded attempt, a sync retry,
+    // an error with a full C# backtrace, and because a failed load is never cached it repeats on
+    // EVERY later loading session (measured 2026-10-12: 337 missing paths, 6,038 failures, a fixed
+    // +4 s on every room entry). Engine.Exists is a pck lookup, so it filters them out for free.
+    private static bool AddPath(HashSet<string> target, string path, ref int droppedMissing)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !path.StartsWith("res://", StringComparison.Ordinal))
+            return false;
+        if (!ResourceLoader.Exists(path, ""))
+        {
+            droppedMissing++;
+            return false;
+        }
+        return target.Add(path);
+    }
+
     private static string[] CacheRunExtras(string key, CharacterModel[] characters)
     {
         var result = new HashSet<string>(StringComparer.Ordinal);
         int cards = 0;
         int failures = 0;
+        int droppedMissing = 0;
         foreach (CharacterModel character in characters)
         {
-            cards += AddCardPaths(result, SafeCards(character?.CardPool), out int perCharacterFailures);
+            cards += AddCardPaths(result, SafeCards(character?.CardPool), out int perCharacterFailures, ref droppedMissing);
             failures += perCharacterFailures;
         }
         foreach (CardPoolModel pool in SafeSharedPools())
-            cards += AddCardPaths(result, pool == null ? null : pool.AllCards, out _);
+            cards += AddCardPaths(result, pool == null ? null : pool.AllCards, out _, ref droppedMissing);
         RunExtrasCache[key] = result.ToArray();
-        PatchHelper.Log($"{Tag} S1 run extras built: characters={key} cards={cards:N0} paths={result.Count:N0} path_failures={failures:N0}");
+        PatchHelper.Log($"{Tag} S1 run extras built: characters={key} cards={cards:N0} paths={result.Count:N0} path_failures={failures:N0} dropped_missing={droppedMissing:N0}");
         return RunExtrasCache[key];
     }
 
@@ -244,6 +263,7 @@ public static class RunScopedPreloadPatches
         int blocked = 0;
         int encounters = 0;
         int encounterFailures = 0;
+        int droppedMissing = 0;
 
         foreach (EncounterModel encounter in SafeEnumerate(() => act.AllEncounters))
         {
@@ -253,13 +273,13 @@ public static class RunScopedPreloadPatches
             try
             {
                 foreach (string path in ReflectPaths(encounter, EncounterPathProperties))
-                    result.Add(path);
+                    AddPath(result, path, ref droppedMissing);
                 foreach (string path in SafeEnumerableStrings(() => encounter.ExtraAssetPaths))
-                    result.Add(path);
+                    AddPath(result, path, ref droppedMissing);
                 foreach (string path in SafeEnumerableStrings(() => encounter.MapNodeAssetPaths))
-                    result.Add(path);
+                    AddPath(result, path, ref droppedMissing);
                 foreach (MonsterModel monster in SafeEnumerate(() => encounter.AllPossibleMonsters))
-                    AddMonsterPaths(result, monster, ref visited, ref blocked);
+                    AddMonsterPaths(result, monster, ref visited, ref blocked, ref droppedMissing);
             }
             catch (Exception exception)
             {
@@ -270,14 +290,14 @@ public static class RunScopedPreloadPatches
         }
 
         foreach (MonsterModel monster in SafeEnumerate(() => act.AllMonsters))
-            AddMonsterPaths(result, monster, ref visited, ref blocked);
+            AddMonsterPaths(result, monster, ref visited, ref blocked, ref droppedMissing);
 
         ActExtrasCache[key] = result.ToArray();
-        PatchHelper.Log($"{Tag} S1 act extras built: act={key} encounters={encounters:N0} monsters_visited={visited:N0} guard_fallback={blocked:N0} encounter_failures={encounterFailures:N0} paths={result.Count:N0} elapsed={timer.ElapsedMilliseconds}ms");
+        PatchHelper.Log($"{Tag} S1 act extras built: act={key} encounters={encounters:N0} monsters_visited={visited:N0} guard_fallback={blocked:N0} encounter_failures={encounterFailures:N0} paths={result.Count:N0} dropped_missing={droppedMissing:N0} elapsed={timer.ElapsedMilliseconds}ms");
         return ActExtrasCache[key];
     }
 
-    private static void AddMonsterPaths(HashSet<string> target, MonsterModel monster, ref int visited, ref int blocked)
+    private static void AddMonsterPaths(HashSet<string> target, MonsterModel monster, ref int visited, ref int blocked, ref int droppedMissing)
     {
         if (monster == null)
             return;
@@ -287,7 +307,7 @@ public static class RunScopedPreloadPatches
             foreach (string path in monster.AssetPaths ?? Enumerable.Empty<string>())
             {
                 if (!string.IsNullOrWhiteSpace(path))
-                    target.Add(path);
+                    AddPath(target, path, ref droppedMissing);
             }
         }
         catch (Exception exception)
@@ -298,11 +318,11 @@ public static class RunScopedPreloadPatches
             // VisualsPath is a plain path string, so the creature's visuals warm even when its
             // intents need a run-scoped mutable instance (TASK-051 F99).
             foreach (string fallback in ReflectPaths(monster, new[] { "VisualsPath" }))
-                target.Add(fallback);
+                AddPath(target, fallback, ref droppedMissing);
         }
     }
 
-    private static int AddCardPaths(HashSet<string> target, IEnumerable<CardModel> cards, out int failures)
+    private static int AddCardPaths(HashSet<string> target, IEnumerable<CardModel> cards, out int failures, ref int droppedMissing)
     {
         int count = 0;
         failures = 0;
@@ -314,7 +334,7 @@ public static class RunScopedPreloadPatches
             try
             {
                 foreach (string path in ReflectPaths(card, CardPathProperties))
-                    target.Add(path);
+                    AddPath(target, path, ref droppedMissing);
             }
             catch
             {
@@ -376,14 +396,15 @@ public static class RunScopedPreloadPatches
             int characterCards = 0;
             int sharedCards = 0;
             int pathFailures = 0;
+            int droppedMissing = 0;
             foreach (CharacterModel character in chosen)
             {
-                characterCards += AddCardPaths(scratch, SafeCards(character?.CardPool), out int failures);
+                characterCards += AddCardPaths(scratch, SafeCards(character?.CardPool), out int failures, ref droppedMissing);
                 pathFailures += failures;
             }
             foreach (CardPoolModel pool in SafeSharedPools())
-                sharedCards += AddCardPaths(scratch, pool == null ? null : pool.AllCards, out _);
-            PatchHelper.Log($"{Tag} S0 run-enter #{_runReports}: {DescribeScope()} mode={(IsScopedMode() ? "scoped" : "global")} characters={chosenIds} character_cards={characterCards:N0} shared_cards={sharedCards:N0} scoped_card_paths={scratch.Count:N0} path_failures={pathFailures:N0} global_cards_for_reference={SafeCount(() => ModelDb.AllCards.Count()):N0} game_run_set={SafeCount(() => AssetSets.RunSet?.Count ?? -1):N0} cached_extras={RunExtrasCache.Count} elapsed={timer.ElapsedMilliseconds}ms {MemoryLine()}");
+                sharedCards += AddCardPaths(scratch, pool == null ? null : pool.AllCards, out _, ref droppedMissing);
+            PatchHelper.Log($"{Tag} S0 run-enter #{_runReports}: {DescribeScope()} mode={(IsScopedMode() ? "scoped" : "global")} characters={chosenIds} character_cards={characterCards:N0} shared_cards={sharedCards:N0} scoped_card_paths={scratch.Count:N0} path_failures={pathFailures:N0} dropped_missing={droppedMissing:N0} global_cards_for_reference={SafeCount(() => ModelDb.AllCards.Count()):N0} game_run_set={SafeCount(() => AssetSets.RunSet?.Count ?? -1):N0} cached_extras={RunExtrasCache.Count} elapsed={timer.ElapsedMilliseconds}ms {MemoryLine()}");
         }
         catch (Exception exception)
         {

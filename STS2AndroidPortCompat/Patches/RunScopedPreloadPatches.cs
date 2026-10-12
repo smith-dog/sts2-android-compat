@@ -24,9 +24,15 @@ namespace STS2Mobile.Patches;
 // per-act replacement, instead of inventing a parallel loader.
 //
 // Step S0 (report-only) and step S1 (enrichment) live together because they are the same concern.
-// preload_scope_mode=global (default) keeps every previous behaviour: nothing is added and nothing
-// is skipped, only the S0 report lines are emitted. preload_scope_mode=scoped turns on the
-// enrichment and makes the startup collector skip the groups this unit now covers.
+// preload_scope_mode=scoped is the in-service default: the startup collector skips the groups this unit
+// covers, the chosen character's cards and the current act's creatures are merged into the game's own
+// sets, and the previous act's pins are released on act entry (S2) so its sweep can reclaim them.
+// preload_scope_mode=global is the rollback valve: it restores the old global warm-up exactly, nothing
+// added, nothing skipped, only the S0 report lines.
+// The two gates are deliberately independent. preload_scope_probe_enabled switches the S0 report
+// postfixes only; the enrichment is switched by the mode. Gating both on the probe would mean that
+// turning the probe off while the mode stays scoped skips the startup collection AND never enriches,
+// leaving every act's assets to load on demand in the middle of a run.
 public static class RunScopedPreloadPatches
 {
     internal const string Tag = "[RunScope]";
@@ -51,16 +57,47 @@ public static class RunScopedPreloadPatches
     private static string _previousActKey = "";
     private static string[] _previousActExtras = Array.Empty<string>();
 
+    // The extras released by the most recent act swap. Releasing a pin only drops our claim on the path,
+    // so the swap is not proven until the game's own sweep actually lets those paths out of the cache;
+    // the unload filter reports against this set.
+    private static readonly HashSet<string> ReleasedActPaths = new HashSet<string>(StringComparer.Ordinal);
+    private static string _releasedActKey = "";
+    private static bool _enrichmentInstalled;
+
     public static bool IsScopedMode()
     {
-        return string.Equals(AndroidSettingsBridge.GetString(ScopeModeKey, "global"), "scoped", StringComparison.OrdinalIgnoreCase);
+        return string.Equals(AndroidSettingsBridge.GetString(ScopeModeKey, "scoped"), "scoped", StringComparison.OrdinalIgnoreCase);
+    }
+
+    // The startup collector may only skip the groups this unit covers when the enrichment really is
+    // installed; a failed target lookup must not be able to leave the act assets uncollected.
+    public static bool ScopedEnrichmentActive()
+    {
+        return IsScopedMode() && _enrichmentInstalled;
+    }
+
+    internal static string ReleasedActKey => _releasedActKey;
+
+    internal static int CountReleasedActPaths(IEnumerable<string> paths)
+    {
+        if (paths == null || ReleasedActPaths.Count == 0)
+            return 0;
+        int count = 0;
+        foreach (string path in paths)
+        {
+            if (path != null && ReleasedActPaths.Contains(path))
+                count++;
+        }
+        return count;
     }
 
     public static void Apply(Harmony harmony)
     {
-        if (!AndroidSettingsBridge.GetBool("preload_scope_probe_enabled", true))
+        bool reportEnabled = AndroidSettingsBridge.GetBool("preload_scope_probe_enabled", true);
+        bool scoped = IsScopedMode();
+        if (!reportEnabled && !scoped)
         {
-            PatchHelper.Log($"{Tag} disabled by preload_scope_probe_enabled=false.");
+            PatchHelper.Log($"{Tag} disabled: preload_scope_probe_enabled=false and mode={ModeName()}.");
             return;
         }
 
@@ -75,17 +112,26 @@ public static class RunScopedPreloadPatches
                 PatchHelper.Log($"{Tag} target lookup failed: LoadActAssets={loadAct != null} LoadRunAssets={loadRun != null} GetRunAssetPaths={getRunPaths != null} ActModel.AssetPaths={actAssetPaths != null}.");
                 return;
             }
-            harmony.Patch(loadAct, postfix: new HarmonyMethod(typeof(RunScopedPreloadPatches), nameof(LoadActAssetsPostfix)));
-            harmony.Patch(loadRun, postfix: new HarmonyMethod(typeof(RunScopedPreloadPatches), nameof(LoadRunAssetsPostfix)));
-            harmony.Patch(getRunPaths, postfix: new HarmonyMethod(typeof(RunScopedPreloadPatches), nameof(GetRunAssetPathsPostfix)));
-            harmony.Patch(actAssetPaths, postfix: new HarmonyMethod(typeof(RunScopedPreloadPatches), nameof(ActAssetPathsPostfix)));
-            PatchHelper.Log($"{Tag} installed: mode={(IsScopedMode() ? "scoped" : "global")} report=LoadActAssets+LoadRunAssets enrich=GetRunAssetPaths(cards)+ActModel.AssetPaths(monsters) card_props={CardPathProperties.Length}");
+            if (reportEnabled)
+            {
+                harmony.Patch(loadAct, postfix: new HarmonyMethod(typeof(RunScopedPreloadPatches), nameof(LoadActAssetsPostfix)));
+                harmony.Patch(loadRun, postfix: new HarmonyMethod(typeof(RunScopedPreloadPatches), nameof(LoadRunAssetsPostfix)));
+            }
+            if (scoped)
+            {
+                harmony.Patch(getRunPaths, postfix: new HarmonyMethod(typeof(RunScopedPreloadPatches), nameof(GetRunAssetPathsPostfix)));
+                harmony.Patch(actAssetPaths, postfix: new HarmonyMethod(typeof(RunScopedPreloadPatches), nameof(ActAssetPathsPostfix)));
+                _enrichmentInstalled = true;
+            }
+            PatchHelper.Log($"{Tag} installed: mode={ModeName()} report={reportEnabled} enrich={scoped} enrich=GetRunAssetPaths(cards)+ActModel.AssetPaths(monsters) card_props={CardPathProperties.Length}");
         }
         catch (Exception exception)
         {
             PatchHelper.Log($"{Tag} install failed: {exception.GetType().Name}: {exception.Message}");
         }
     }
+
+    private static string ModeName() => IsScopedMode() ? "scoped" : "global";
 
     // ---- step S1: enrichment of the game's own scoped sets ----
 
@@ -135,9 +181,19 @@ public static class RunScopedPreloadPatches
             if (newAct && _previousActExtras.Length > 0)
             {
                 if (IsUnpinPreviousEnabled())
+                {
                     released = LifecycleAndPerformancePatches.ReleaseProtectedPaths(_previousActExtras);
+                    ReleasedActPaths.Clear();
+                    foreach (string path in _previousActExtras)
+                        ReleasedActPaths.Add(path);
+                    _releasedActKey = _previousActKey;
+                }
                 else
+                {
+                    ReleasedActPaths.Clear();
+                    _releasedActKey = "";
                     PatchHelper.Log($"{Tag} S2 act-swap suppressed by preload_act_unpin_previous=false: previous={_previousActKey} candidates={_previousActExtras.Length:N0}");
+                }
             }
 
             var merged = new HashSet<string>(__result, StringComparer.Ordinal);

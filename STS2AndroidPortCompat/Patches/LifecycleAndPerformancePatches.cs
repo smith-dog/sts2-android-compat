@@ -281,24 +281,54 @@ public static class LifecycleAndPerformancePatches
         }
     }
 
-    public static void AssetCacheUnloadAssetsPrefix(ref IEnumerable<string> __0)
+    public static void AssetCacheUnloadAssetsPrefix(AssetCache __instance, ref IEnumerable<string> __0)
     {
         if (__0 == null)
             return;
         try
         {
-            var filtered = FilterAndroidProtectedAssets(__0, out int skipped, out string skippedByCategory);
-            if (skipped > 0)
-            {
-                __0 = filtered;
-                if (IsPreloadDebugEnabled())
-                    PatchHelper.Log($"[PreloadDiag] protected Android runtime cache skipped {skipped:N0} unload candidate(s) by_category=[{skippedByCategory}].");
-            }
+            var candidates = __0 as string[] ?? __0.ToArray();
+            var passed = FilterAndroidProtectedAssets(candidates, out int retained, out string retainedByCategory);
+            if (retained > 0)
+                __0 = passed;
+            if (IsPreloadDebugEnabled())
+                LogUnloadSweep(__instance, candidates.Length, retained, retainedByCategory, passed);
         }
         catch (Exception exception)
         {
             PatchHelper.Log($"Protected Android runtime cache unload filter failed: {exception.Message}");
         }
+    }
+
+    // What the game really takes out of the cache is what we pass it minus what its own missed-list
+    // keeps for the end of the loading session, so reporting only our own filter would overstate the
+    // reclaim. prev_act_unloaded is the scoped-mode proof: paths from the act we just left leaving.
+    private static void LogUnloadSweep(AssetCache cache, int candidates, int retained, string retainedByCategory, List<string> passed)
+    {
+        HashSet<string> missedAssets = null;
+        try
+        {
+            missedAssets = AccessTools.Field(typeof(AssetCache), "_missedCacheAssets")?.GetValue(cache) as HashSet<string>;
+        }
+        catch
+        {
+            // The sweep itself does not need this; only the split of the report does.
+        }
+
+        int heldByMissedList = 0;
+        var unloaded = new List<string>(passed.Count);
+        foreach (string path in passed)
+        {
+            if (missedAssets != null && missedAssets.Contains(path))
+            {
+                heldByMissedList++;
+                continue;
+            }
+            unloaded.Add(path);
+        }
+
+        int prevActUnloaded = RunScopedPreloadPatches.CountReleasedActPaths(unloaded);
+        PatchHelper.Log($"[PreloadDiag] Android cache sweep: candidates={candidates:N0} retained_by_pins={retained:N0} passed={passed.Count:N0} unloaded={unloaded.Count:N0} held_by_missed_list={heldByMissedList:N0} prev_act_unloaded={prevActUnloaded:N0}{(prevActUnloaded > 0 ? $" prev_act={RunScopedPreloadPatches.ReleasedActKey}" : "")} protected_total={ProtectedWarmAssetPathCount:N0} retained_by_category=[{retainedByCategory}]");
     }
 
     public static void AssetCacheUnloadMissedCacheAssetsPrefix(AssetCache __instance)
@@ -627,7 +657,7 @@ public static class LifecycleAndPerformancePatches
         TryAddModelAssets(result, "AllCards.RunAssetPaths", () => ModelDb.AllCards.SelectMany(card => card.RunAssetPaths));
         TryAddModelAssets(result, "AllCharacters.AssetPaths", () => ModelDb.AllCharacters.SelectMany(character => character.AssetPaths));
         TryAddModelAssets(result, "AllCharacters.CharacterSelect", () => ModelDb.AllCharacters.SelectMany(character => character.AssetPathsCharacterSelect));
-        if (RunScopedPreloadPatches.IsScopedMode())
+        if (RunScopedPreloadPatches.ScopedEnrichmentActive())
             PatchHelper.Log($"{RunScopedPreloadPatches.Tag} S1 startup skip: AllActs/AllEncounters are enriched per act at LoadActAssets instead (mutable act instance also unlocks the monsters that throw on canonical ones).");
         else
         {
@@ -813,7 +843,10 @@ public static class LifecycleAndPerformancePatches
 
     private static bool IsCardArtWarmupEnabled()
     {
-        if (RunScopedPreloadPatches.IsScopedMode())
+        // Scoped mode moves card art onto the chosen character's own run set, but only once the
+        // enrichment is actually installed - otherwise nothing would warm it and every first reveal
+        // would pay the load.
+        if (RunScopedPreloadPatches.ScopedEnrichmentActive())
             return false;
         return string.Equals(AndroidSettingsBridge.GetString("preload_card_art_warmup_mode", "all"), "all", StringComparison.OrdinalIgnoreCase);
     }
@@ -897,24 +930,24 @@ public static class LifecycleAndPerformancePatches
         }
     }
 
-    private static IEnumerable<string> FilterAndroidProtectedAssets(IEnumerable<string> paths, out int skipped, out string skippedByCategory)
+    private static List<string> FilterAndroidProtectedAssets(IEnumerable<string> paths, out int retained, out string retainedByCategory)
     {
         string[] protectedPaths = GetAndroidProtectedAssetPaths();
         if (protectedPaths.Length == 0)
         {
-            skipped = 0;
-            skippedByCategory = "";
-            return paths;
+            retained = 0;
+            retainedByCategory = "";
+            return paths as List<string> ?? new List<string>(paths);
         }
         var protectedSet = new HashSet<string>(protectedPaths, StringComparer.Ordinal);
         var result = new List<string>();
         var categories = new SortedDictionary<string, int>(StringComparer.Ordinal);
-        skipped = 0;
+        retained = 0;
         foreach (string path in paths)
         {
             if (protectedSet.Contains(path))
             {
-                skipped++;
+                retained++;
                 string category = CategorizeAssetPath(path);
                 categories.TryGetValue(category, out int count);
                 categories[category] = count + 1;
@@ -922,7 +955,7 @@ public static class LifecycleAndPerformancePatches
             }
             result.Add(path);
         }
-        skippedByCategory = categories.Count == 0
+        retainedByCategory = categories.Count == 0
             ? ""
             : string.Join(",", categories.Select(pair => $"{pair.Key}={pair.Value:N0}"));
         return result;

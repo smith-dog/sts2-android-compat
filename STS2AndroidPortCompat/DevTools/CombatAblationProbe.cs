@@ -28,6 +28,18 @@ namespace STS2Mobile.DevTools;
 // steady state: the encounter itself changes what is on screen between blocks, so an unrandomized order
 // would attribute that drift to whichever knob ran first.
 //
+// The knobs: CPU/GPU particle amount=0; GPU process-material collision_mode=0 for EVERY GPU system in the
+// room (visual-preserving, and the direct test of "is the slime collision bug alive here on a surface the
+// vfx_particle_rigid_off valve cannot reach - that valve only rewrites NVfxParticleSystem._Ready");
+// SpineSlot nodes hidden; screen-reading-shader items hidden; and with +spine the whole SpineSprite hidden.
+// A census line reports collision_mode per GPU system before the first block, so the collision answer does
+// not depend on a block happening to read cheap.
+//
+// Units, so this is not compared against the wrong baseline: gpu_avg_ms here is a block MEAN from the
+// viewport render-time query, while the 29.46-48.63 ms in F411 were per-frame STALL readings. The
+// comparable quantity for both is "does the frame make the 16.67 ms vsync deadline": a mean of 19 ms is
+// already a 33 ms frame regime, a mean of 14.4 ms is a 16.7 ms regime.
+//
 // Safety contract: every mutation is recorded as (node, property, original) and written back before the
 // next block, on abort, and on room change. Nothing here persists to disk and nothing edits settings.
 public static class CombatAblationProbe
@@ -68,6 +80,11 @@ public static class CombatAblationProbe
         // particles | slots | screen_readers | visuals - decides which property gets ablated.
         public string Kind { get; }
         public List<Node> Matches = new List<Node>();
+
+        // Census only: every GPU particle system and every particle-collision/attractor node found in the
+        // room, so "is there an unpatched collision surface here" is answered from the log, not from a guess.
+        public List<Node> AllGpuInRoom = new List<Node>();
+        public List<Node> CollisionNodes = new List<Node>();
     }
 
     private static SceneTree _tree;
@@ -145,6 +162,7 @@ public static class CombatAblationProbe
             foreach (Knob knob in knobs)
                 PatchHelper.Log($"[VfxAblate] plan knob={knob.Name} kind={knob.Kind} matches={knob.Matches.Count} " +
                                 $"nodes={DescribeNodes(knob.Matches)}");
+            LogCollisionCensus(knobs);
 
             foreach (int index in BuildPlan(knobs.Count))
             {
@@ -214,23 +232,36 @@ public static class CombatAblationProbe
     private static List<Knob> BuildKnobs()
     {
         var particles = new Knob("particles_off", "particles");
+        var collision = new Knob("gpu_collision_off", "collision");
         var slots = new Knob("slot_nodes_hidden", "slots");
         var readers = new Knob("screen_readers_hidden", "screen_readers");
         var visuals = new Knob("spine_visuals_hidden", "visuals");
 
-        List<Node> anchors = FindAnchors();
-        HashSet<Node> visualsRoots = new HashSet<Node>(anchors);
-        foreach (Node anchor in anchors)
+        // Only the Spine ancestor of each anchor, never the anchor itself: the coarse "hide the body" knob has
+        // to mean "hide the skeleton draws", not "hide every node the filter happened to name".
+        var visualsRoots = new HashSet<Node>();
+        foreach (Node anchor in FindAnchors())
         {
             Node root = VisualRootOf(anchor);
-            if (root != null)
+            if (root != null && root.GetClass().IndexOf("Spine", StringComparison.OrdinalIgnoreCase) >= 0)
                 visualsRoots.Add(root);
         }
 
         foreach (Node node in Descendants(_walkRoot))
         {
             if (IsParticles(node) && (MatchesFilter(node) || InsideAny(node, visualsRoots)))
+            {
                 particles.Matches.Add(node);
+                if (node.GetClass().StartsWith("GPUParticles", StringComparison.OrdinalIgnoreCase))
+                    collision.Matches.Add(node);
+            }
+            // Any GPU system in the room counts for the collision census: the slime case was one system
+            // arming a whole-frame cost, and it was not the creature's own.
+            if (node.GetClass().StartsWith("GPUParticles", StringComparison.OrdinalIgnoreCase))
+                collision.AllGpuInRoom.Add(node);
+            if (node.GetClass().IndexOf("ParticlesCollision", StringComparison.OrdinalIgnoreCase) >= 0
+                || node.GetClass().IndexOf("ParticlesAttractor", StringComparison.OrdinalIgnoreCase) >= 0)
+                collision.CollisionNodes.Add(node);
             if (node.GetClass().IndexOf("SpineSlot", StringComparison.OrdinalIgnoreCase) >= 0 && InsideAny(node, visualsRoots))
                 slots.Matches.Add(node);
             if (_spineKnobAllowed && visualsRoots.Contains(node))
@@ -238,7 +269,14 @@ public static class CombatAblationProbe
             if (node is CanvasItem canvasItem && IsScreenReader(canvasItem))
                 readers.Matches.Add(canvasItem);
         }
-        return new List<Knob> { particles, slots, readers, visuals };
+        // The collision question is not scoped to the creature: the slime case was ONE system somewhere in
+        // the frame arming a whole-frame GPU cost, so this knob takes every GPU system in the room.
+        foreach (Node gpu in collision.AllGpuInRoom)
+        {
+            if (!collision.Matches.Contains(gpu))
+                collision.Matches.Add(gpu);
+        }
+        return new List<Knob> { particles, collision, slots, readers, visuals };
     }
 
     private static List<Node> FindAnchors()
@@ -371,7 +409,8 @@ public static class CombatAblationProbe
         double start = Time.GetTicksMsec();
         double previousTick = start;
         double sumMs = 0.0, maxMs = 0.0, sumGpu = 0.0, maxGpu = 0.0, sumCpuRender = 0.0;
-        int frames = 0, samples = 0;
+        double sumDraws = 0.0, sumPrims = 0.0;
+        int frames = 0, samples = 0, counterSamples = 0;
         while (true)
         {
             await _tree.ToSignal(_tree, SceneTree.SignalName.ProcessFrame);
@@ -384,6 +423,18 @@ public static class CombatAblationProbe
             if (frameMs > maxMs)
                 maxMs = frameMs;
             frames++;
+            // Averaged on purpose: the first round sampled these once at block end, and every block - hid
+            // 71 draws or hid nothing at all - reported draws=725, so a snapshot cannot discriminate.
+            try
+            {
+                sumDraws += Performance.GetMonitor(Performance.Monitor.RenderTotalDrawCallsInFrame);
+                sumPrims += Performance.GetMonitor(Performance.Monitor.RenderTotalPrimitivesInFrame);
+                counterSamples++;
+            }
+            catch
+            {
+                // A missing counter only costs this block its draws/prims average, not its frame numbers.
+            }
             (double gpu, double cpu, bool ok) = ReadRenderTimes();
             if (ok)
             {
@@ -401,7 +452,7 @@ public static class CombatAblationProbe
                         $"matched={(knob == null ? 0 : targets.Count)} ablated={ablated} restored={Pending.Count} " +
                         $"frame_avg_ms={frameAvg:F2} frame_max_ms={maxMs:F1} " +
                         $"gpu_avg_ms={gpuAvg:F2} gpu_max_ms={maxGpu:F2} render_cpu_avg_ms={(samples > 0 ? sumCpuRender / samples : -1):F2} " +
-                        $"draws={Monitor(Performance.Monitor.RenderTotalDrawCallsInFrame)} prims={Monitor(Performance.Monitor.RenderTotalPrimitivesInFrame)}");
+                        $"draws_avg={(counterSamples > 0 ? sumDraws / counterSamples : -1):F1} prims_avg={(counterSamples > 0 ? sumPrims / counterSamples : -1):F0} counters={counterSamples}/{frames}");
         // The cross-check that this block really drew less: without it a flat reading could equally mean
         // "the knob is cheap" or "the knob never took effect".
         try
@@ -448,6 +499,10 @@ public static class CombatAblationProbe
                         node.Set("amount", 0);
                         touched++;
                         break;
+                    case "collision":
+                        if (PatchCollisionOff(node))
+                            touched++;
+                        break;
                     case "slots":
                     case "visuals":
                     case "screen_readers":
@@ -488,6 +543,101 @@ public static class CombatAblationProbe
             }
         }
         return restored;
+    }
+
+    // The collision axis, reported before any knob runs. Why it is separate: our shipped valve
+    // vfx_particle_rigid_off only rewrites systems created through NVfxParticleSystem._Ready, so a system
+    // authored directly in a creature or spine scene would keep RIGID collision and never be touched - the
+    // same shape as the slime bug (one emitting system = a fixed multi-ms frame cost) on a surface the
+    // valve cannot reach. This line answers "how many GPU systems are alive, how many of them collide, and
+    // are there collision/attractor nodes in the room" without waiting for a block to infer it.
+    private static void LogCollisionCensus(List<Knob> knobs)
+    {
+        Knob collision = null;
+        foreach (Knob knob in knobs)
+        {
+            if (knob.Kind == "collision")
+                collision = knob;
+        }
+        if (collision == null)
+            return;
+        int cpu = 0, gpu = 0, colliding = 0;
+        foreach (Node node in Descendants(_walkRoot))
+        {
+            if (!IsParticles(node))
+                continue;
+            if (node.GetClass().StartsWith("GPUParticles", StringComparison.OrdinalIgnoreCase))
+                gpu++;
+            else
+                cpu++;
+        }
+        foreach (Node node in collision.AllGpuInRoom)
+        {
+            string mode = ReadMaterialProp(node, "collision_mode");
+            if (mode != "0" && mode != "n/a")
+                colliding++;
+            if (colliding <= MaxNamedMatches)
+                PatchHelper.Log($"[VfxAblate] gpu_system name={node.GetName()} class={node.GetClass()} " +
+                                $"amount={ReadProp(node, "amount")} lifetime={ReadProp(node, "lifetime")} " +
+                                $"emitting={ReadProp(node, "emitting")} preprocess={ReadProp(node, "preprocess")} " +
+                                $"collision_mode={mode} trap={ReadMaterialProp(node, "trap")} " +
+                                $"collision_base_width={ReadMaterialProp(node, "collision_base_width")} " +
+                                $"visibility_rect={ReadProp(node, "visibility_rect")} parent={node.GetParent()?.GetName()}");
+        }
+        PatchHelper.Log($"[VfxAblate] census particles_cpu={cpu} particles_gpu={gpu} gpu_with_collision={colliding} " +
+                        $"collision_or_attractor_nodes={collision.CollisionNodes.Count} " +
+                        $"ladder_gpu_targets={collision.Matches.Count} rigid_valve_scope=NVfxParticleSystem._Ready");
+    }
+
+    // Visual-preserving on purpose: collision_mode=0 changes nothing about how the particles look, only
+    // whether the system pays for a collision solve. The material is a shared sub-resource, so the knob
+    // swaps in a duplicate and the restore table writes the ORIGINAL material object back.
+    private static bool PatchCollisionOff(Node node)
+    {
+        Variant material = node.Get("process_material");
+        if (material.VariantType != Variant.Type.Object)
+            return false;
+        GodotObject source = material.AsGodotObject();
+        if (source == null || !source.HasMethod("duplicate"))
+            return false;
+        string mode = ReadMaterialProp(node, "collision_mode");
+        if (mode == "0" || mode == "n/a")
+            return false;
+        GodotObject copy = source.Call("duplicate").AsGodotObject();
+        if (copy == null)
+            return false;
+        copy.Set("collision_mode", 0);
+        Pending.Add(new Restoration(node, "process_material", material));
+        node.Set("process_material", copy);
+        return true;
+    }
+
+    private static string ReadMaterialProp(Node node, string property)
+    {
+        try
+        {
+            Variant material = node.Get("process_material");
+            if (material.VariantType != Variant.Type.Object)
+                return "n/a";
+            GodotObject source = material.AsGodotObject();
+            return source?.Get(property).ToString() ?? "n/a";
+        }
+        catch
+        {
+            return "n/a";
+        }
+    }
+
+    private static string ReadProp(Node node, string property)
+    {
+        try
+        {
+            return node.Get(property).ToString();
+        }
+        catch
+        {
+            return "n/a";
+        }
     }
 
     private static string DescribeNodes(List<Node> nodes)
@@ -559,18 +709,6 @@ public static class CombatAblationProbe
         {
             _measureViewport = default;
             PatchHelper.Log($"[VfxAblate] measurement enable failed: {exception.GetType().Name} {exception.Message}");
-        }
-    }
-
-    private static string Monitor(Performance.Monitor id)
-    {
-        try
-        {
-            return Performance.GetMonitor(id).ToString("F0");
-        }
-        catch
-        {
-            return "n/a";
         }
     }
 

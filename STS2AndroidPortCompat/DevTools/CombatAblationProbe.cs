@@ -79,7 +79,12 @@ public static class CombatAblationProbe
     private const int MaxVisualGroups = 6;
     private const int MaxFeelerBones = 8;
     private const int MaxPerGroupManualKnobs = 2;
-    private const int TopThreads = 3;
+
+    // Print EVERY thread at or above this share, not the top three: in the heaviest block of round 8 the three
+    // printed threads summed 18.5 of 25.6 ms/frame, so 7 ms of real work sat unlisted - and "where does the
+    // time go" is exactly the question this column exists to answer.
+    private const double MinThreadMillisPerFrame = 0.1;
+    private const int MaxThreadEntries = 12;
 
     // The feeler attachments hang on the bones the markers call particle_attach_1..4 (the marker NODES are
     // named fxnode1..4, which is what made the first two versions of this filter find nothing).
@@ -163,6 +168,8 @@ public static class CombatAblationProbe
     private static bool _running;
     private static Rid _measureViewport;
     private static bool _measuring;
+    private static string _pid;
+    private static string _pidThreadName;
     private static readonly List<Restoration> Pending = new List<Restoration>();
 
     public static void Apply(Harmony harmony)
@@ -1436,6 +1443,9 @@ public static class CombatAblationProbe
     // read /proc/self/task/<pid>/stat as "the main thread" and returned 0.000 in 14/14 blocks, because on this
     // APK the thread whose tid equals the pid is the idle Java main thread while Godot's loop runs elsewhere.
     // Sweeping the task directory finds the real worker(s) by name instead of by assumption.
+    // Threads that share a comm (Godot's loop thread keeps the app's own name, and the pid thread is idle but
+    // present) are printed per THREAD, because lumping them by name is what forced round 8 to report the main
+    // loop as "less than the third entry" instead of a number.
     private static Dictionary<string, double> SnapshotThreadMillis()
     {
         var snapshot = new Dictionary<string, double>(StringComparer.Ordinal);
@@ -1446,9 +1456,10 @@ public static class CombatAblationProbe
                 double millis = ParseCpuMillis(SafeReadText(directory + "/stat"));
                 if (millis < 0.0)
                     continue;
-                string name = ThreadName(directory);
-                snapshot.TryGetValue(name, out double known);
-                snapshot[name] = known + millis;   // Godot names several threads identically; sum them
+                string tid = System.IO.Path.GetFileName(directory);
+                snapshot[ThreadName(directory, tid)] = millis;
+                if (tid == ProcessId())
+                    _pidThreadName = ThreadName(directory, tid);
             }
         }
         catch
@@ -1456,6 +1467,50 @@ public static class CombatAblationProbe
             // An empty snapshot costs this block its cpu_threads column, not its frame or GPU numbers.
         }
         return snapshot;
+    }
+
+    private static string ProcessId()
+    {
+        if (_pid == null)
+            _pid = System.Diagnostics.Process.GetCurrentProcess().Id.ToString();
+        return _pid;
+    }
+
+    private static string ThreadName(string taskDirectory, string tid)
+    {
+        string name = SafeReadText(taskDirectory + "/comm").Trim();
+        return name.Length > 0 ? $"{name}#{tid}" : tid;
+    }
+
+    // The column is per frame so it is comparable with the frame_ms column at the same scale. A thread that
+    // appeared mid-block is skipped rather than counted: its baseline is unknown and an invented one would
+    // show up as a fake cost step. Names are truncated by the kernel at 15 characters, so "*" marks the one
+    // that IS the pid thread's own comm - the case the name alone cannot separate.
+    private static string DescribeThreadDelta(Dictionary<string, double> start, Dictionary<string, double> end, int frames)
+    {
+        if (frames <= 0 || start.Count == 0 || end.Count == 0)
+            return "unavailable";
+        var deltas = new List<KeyValuePair<string, double>>();
+        foreach (KeyValuePair<string, double> entry in end)
+        {
+            if (!start.TryGetValue(entry.Key, out double before))
+                continue;
+            double perFrame = (entry.Value - before) / frames;
+            if (perFrame < MinThreadMillisPerFrame)
+                continue;
+            deltas.Add(new KeyValuePair<string, double>(entry.Key, perFrame));
+        }
+        deltas.Sort((a, b) => b.Value.CompareTo(a.Value));
+        var printed = new List<string>();
+        for (int i = 0; i < deltas.Count && i < MaxThreadEntries; i++)
+        {
+            string label = deltas[i].Key;
+            if (_pidThreadName != null && label.StartsWith(_pidThreadName + "#", StringComparison.Ordinal))
+                label += "*";
+            printed.Add($"{label}={deltas[i].Value:F3}");
+        }
+        return printed.Count == 0 ? "none>=" + MinThreadMillisPerFrame.ToString("F1")
+                                  : string.Join("|", printed);
     }
 
     private static string SafeReadText(string path)
@@ -1468,34 +1523,6 @@ public static class CombatAblationProbe
         {
             return "";
         }
-    }
-
-    private static string ThreadName(string taskDirectory)
-    {
-        string name = SafeReadText(taskDirectory + "/comm").Trim();
-        return name.Length > 0 ? name : System.IO.Path.GetFileName(taskDirectory);
-    }
-
-    // The column is per frame so it is comparable with the frame_ms column at the same scale. A thread that
-    // appeared mid-block is skipped rather than counted: its baseline is unknown and an invented one would
-    // show up as a fake cost step. Negative deltas cannot happen for cumulative utime/stime, but a thread
-    // recycled under the same name could produce one, and it is reported rather than clamped away.
-    private static string DescribeThreadDelta(Dictionary<string, double> start, Dictionary<string, double> end, int frames)
-    {
-        if (frames <= 0 || start.Count == 0 || end.Count == 0)
-            return "unavailable";
-        var deltas = new List<KeyValuePair<string, double>>();
-        foreach (KeyValuePair<string, double> entry in end)
-        {
-            if (!start.TryGetValue(entry.Key, out double before))
-                continue;
-            deltas.Add(new KeyValuePair<string, double>(entry.Key, (entry.Value - before) / frames));
-        }
-        deltas.Sort((a, b) => b.Value.CompareTo(a.Value));
-        var printed = new List<string>();
-        for (int i = 0; i < deltas.Count && i < TopThreads; i++)
-            printed.Add($"{deltas[i].Key}={deltas[i].Value:F3}");
-        return string.Join("|", printed);
     }
 
     // utime+stime, in clock ticks (USER_HZ=100 here, so one tick = 10 ms: a 6 s block loses at most one tick,

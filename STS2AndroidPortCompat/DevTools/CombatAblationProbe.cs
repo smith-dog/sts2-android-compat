@@ -23,6 +23,8 @@ namespace STS2Mobile.DevTools;
 // name, the native class name, or the node's own texture resource path; e.g. "decimillipede") - append
 // "+spine" to also run the knob that hides the whole SpineSprite. That last one blanks the monster for
 // 6 s, i.e. it can cost him the fight, so it is opt-in by design and the other knobs stay cosmetic.
+// "+lean" trims the knob set to the questions still open in this fight, and "+full" (with +lean) puts the
+// already-answered skeleton levers back for a first run on a different encounter.
 //
 // Knob order is randomized (fixed seed) with extra baseline blocks interleaved, because the fight is not a
 // steady state: the encounter itself changes what is on screen between blocks, so an unrandomized order
@@ -32,15 +34,13 @@ namespace STS2Mobile.DevTools;
 // room; CPU-particle collision_mode=0 as its own knob - CPU particles keep collision on the NODE, so a
 // GPU-only census proves nothing about them and the feelers are CPU systems; SpineSlot nodes hidden;
 // screen-reading-shader items hidden; and per owning creature the sprite hidden (default, behind +spine).
-// +lean swaps the skeleton family for the six levers that separate the update paths from each other:
-// spine_anim_frozen (all roots, animation time ~0), spine_process_off_all (all roots, process_mode=Disabled,
-// which also stops descendants because they inherit), spine_children_process_off (descendants Disabled, the
-// sprite itself untouched), spine_markers_process_off (only the bone/slot markers Disabled),
-// spine_update_mode_off (the sprite stops updating its skeleton, everything keeps processing), and
-// bone_scale_off_fxnode (only the feeler bones collapse, via the game's own find_bone + set_scale_x/y path).
-// The census line runs in every mode and prints collision_mode for both families, so "do the feelers collide?"
-// is answered from a number, not from which valve happens to be installed (vfx_particle_rigid_off rewrites
-// only NVfxParticleSystem._Ready, and that is a GPU-side lever anyway).
+// +lean now runs the four levers whose question is still open, because the earlier families have their
+// answers: spine_update_mode_off on all matched sprites (the anchor: -4 ms of process CPU, floor frames),
+// the same lever on ONE creature group (is that tax per skeleton?), bone_scale_off_particle_attach (the
+// feelers - the marker NODES are called fxnode1..4 while the BONES they track are particle_attach_1..4, and
+// find_bone needs the bone's name), and the baselines. Every block also reports per-thread CPU (cpu_threads=)
+// so the remaining ms can be attributed to a named thread instead of to "the process".
+// The census line runs in every mode and prints collision_mode for both families.
 //
 // Units, so this is not compared against the wrong baseline: gpu_avg_ms here is a block MEAN from the
 // viewport render-time query, while the 29.46-48.63 ms in F411 were per-frame STALL readings. The
@@ -70,17 +70,20 @@ public static class CombatAblationProbe
     private const double RestoreGapMs = 700.0;
     private const double WaitForAnchorsMaxSec = 180.0;
     private const int BlocksPerKnob = 2;
-    // Two, not three: with six skeleton levers the plan is 14 blocks (~94 s), which is what one encounter
-    // gives, and the no-ablation population is already large because a knob that cannot fire (ablated=0)
-    // measures baseline by construction.
-    private const int BaselineBlocks = 2;
+    // Three again: this round runs four levers, so 3 + 4x2 = 11 blocks (~74 s) still fits one encounter, and
+    // the drift in these fights (26.6 ms to 29.7 ms between two baseline blocks of the same round) is what
+    // makes extra baseline samples worth more than extra knobs.
+    private const int BaselineBlocks = 3;
     private const int PlanSeed = 20261012;
     private const int MaxNamedMatches = 6;
     private const int MaxVisualGroups = 6;
     private const int MaxFeelerBones = 8;
+    private const int MaxPerGroupManualKnobs = 2;
+    private const int TopThreads = 3;
 
-    // The feelers are the fxnode* bones (the marker nodes the skeleton exposes for them are named fxnode1..4).
-    private const string FeelerBonePrefix = "fxnode";
+    // The feeler attachments hang on the bones the markers call particle_attach_1..4 (the marker NODES are
+    // named fxnode1..4, which is what made the first two versions of this filter find nothing).
+    private const string FeelerBonePrefix = "particle_attach";
 
     // Preference order for reading the update_mode enum: the first option whose label matches wins, so an
     // explicit "disabled" beats a looser "off"/"never" wording.
@@ -153,10 +156,13 @@ public static class CombatAblationProbe
     // 90 seconds on the question still open: is the skeleton cost linear per creature, and is it vertex
     // regeneration or per-draw submission.
     private static bool _lean;
+
+    // "+full" puts back the levers this fight already answered (subtree / sprite+subtree / markers-only), so
+    // the same decomposition can be re-run on a DIFFERENT encounter without editing the instrument.
+    private static bool _full;
     private static bool _running;
     private static Rid _measureViewport;
     private static bool _measuring;
-    private static int _mainThreadTid;
     private static readonly List<Restoration> Pending = new List<Restoration>();
 
     public static void Apply(Harmony harmony)
@@ -193,6 +199,7 @@ public static class CombatAblationProbe
             string spec = AndroidSettingsBridge.GetString(AblateKey, "");
             _spineKnobAllowed = spec.Contains("+spine", StringComparison.OrdinalIgnoreCase);
             _lean = spec.Contains("+lean", StringComparison.OrdinalIgnoreCase);
+            _full = spec.Contains("+full", StringComparison.OrdinalIgnoreCase);
             _filter = spec.Split('+')[0].Trim();
             if (_tree == null || string.IsNullOrEmpty(_filter))
             {
@@ -305,8 +312,9 @@ public static class CombatAblationProbe
         var childrenOff = new Knob("spine_children_process_off", "children_process");
         var markersOff = new Knob("spine_markers_process_off", "markers_process");
         var updateOff = new Knob("spine_update_mode_off", "update_off");
-        var feelers = new Knob("bone_scale_off_fxnode", "bone_scale");
+        var feelers = new Knob("bone_scale_off_particle_attach", "bone_scale");
         var perGroup = new Dictionary<string, Knob>(StringComparer.Ordinal);
+        var perGroupManual = new Dictionary<string, Knob>(StringComparer.Ordinal);
 
         // Only the Spine ancestor of each anchor, never the anchor itself: the coarse "hide the body" knob has
         // to mean "hide the skeleton draws", not "hide every node the filter happened to name".
@@ -348,15 +356,40 @@ public static class CombatAblationProbe
         // native enum, which happens before the plan is assembled.
         foreach (Node root in visualsRoots)
         {
-            frozen.Matches.Add(root);
             if (!_lean)
+            {
+                frozen.Matches.Add(root);
                 continue;
-            processOff.Matches.Add(root);
-            childrenOff.Matches.Add(root);
-            markersOff.Matches.Add(root);
+            }
+            // Round 7 already priced the subtree (-4 ms), the sprite (-4 ms), both (-5.1 ms) and the markers
+            // (nothing), so lean spends its 74 seconds on what is still open instead of re-measuring it.
             feelers.Matches.Add(root);
             if (_updateModeOffValue >= 0)
                 updateOff.Matches.Add(root);
+            if (_full)
+            {
+                processOff.Matches.Add(root);
+                childrenOff.Matches.Add(root);
+                markersOff.Matches.Add(root);
+            }
+        }
+
+        // The same lever on ONE creature at a time: if three sprites cost ~4 ms and one costs about a third of
+        // it, the tax is per skeleton, and the only content-side lever left is how many of them are on screen.
+        // Roots are sorted by node path, so the two knobs are the same two creatures in every block.
+        if (_lean && _updateModeOffValue >= 0)
+        {
+            var sorted = new List<Node>(visualsRoots);
+            sorted.Sort((a, b) => string.CompareOrdinal(a.GetPath().ToString(), b.GetPath().ToString()));
+            foreach (Node root in sorted)
+            {
+                string group = root.GetParent()?.GetName().ToString() ?? root.GetName().ToString();
+                if (perGroupManual.ContainsKey(group) || perGroupManual.Count >= MaxPerGroupManualKnobs)
+                    continue;
+                var manual = new Knob($"spine_update_off_{group}", "update_off");
+                manual.Matches.Add(root);
+                perGroupManual[group] = manual;
+            }
         }
 
         foreach (Node node in Descendants(_walkRoot))
@@ -395,7 +428,14 @@ public static class CombatAblationProbe
             knobs.Add(knob);
         knobs.Add(frozen);
         if (_lean)
-            knobs.AddRange(new[] { processOff, childrenOff, markersOff, updateOff, feelers });
+        {
+            knobs.Add(updateOff);
+            knobs.Add(feelers);
+            foreach (Knob manual in perGroupManual.Values)
+                knobs.Add(manual);
+            if (_full)
+                knobs.AddRange(new[] { processOff, childrenOff, markersOff });
+        }
         return knobs;
     }
 
@@ -544,7 +584,8 @@ public static class CombatAblationProbe
         // the 16.6 ms vsync floor now that every lever reaches it, so only a CPU-time ruler can still rank the
         // halves - and a per-frame file operation on the wrong thread is exactly what this project's original
         // combat spike turned out to be (the render thread fsync'ing the engine log).
-        (double mainStart, double allStart) = ReadCpuMillis();
+        double allStart = ReadProcessCpuMillis();
+        Dictionary<string, double> threadsStart = SnapshotThreadMillis();
 
         double start = Time.GetTicksMsec();
         double previousTick = start;
@@ -586,16 +627,17 @@ public static class CombatAblationProbe
             }
         }
 
-        (double mainEnd, double allEnd) = ReadCpuMillis();
-        double mainPerFrame = mainStart >= 0.0 && mainEnd >= mainStart && frames > 0 ? (mainEnd - mainStart) / frames : -1.0;
+        double allEnd = ReadProcessCpuMillis();
+        Dictionary<string, double> threadsEnd = SnapshotThreadMillis();
         double allPerFrame = allStart >= 0.0 && allEnd >= allStart && frames > 0 ? (allEnd - allStart) / frames : -1.0;
+        string cpuThreads = DescribeThreadDelta(threadsStart, threadsEnd, frames);
         double gpuAvg = samples > 0 ? sumGpu / samples : -1.0;
         double frameAvg = frames > 0 ? sumMs / frames : 0.0;
         PatchHelper.Log($"[VfxAblate] block \"{label}\" frames={frames} wall_ms={Time.GetTicksMsec() - start:F0} " +
                         $"matched={(knob == null ? 0 : targets.Count)} ablated={ablated} restored={Pending.Count} frozen_via={_freezeMethod} " +
                         $"frame_avg_ms={frameAvg:F2} frame_max_ms={maxMs:F1} " +
                         $"gpu_avg_ms={gpuAvg:F2} gpu_max_ms={maxGpu:F2} render_cpu_avg_ms={(samples > 0 ? sumCpuRender / samples : -1):F2} " +
-                        $"main_cpu_ms_per_frame={mainPerFrame:F3} all_cpu_ms_per_frame={allPerFrame:F3} " +
+                        $"all_cpu_ms_per_frame={allPerFrame:F3} cpu_threads={cpuThreads} " +
                         $"draws_avg={(counterSamples > 0 ? sumDraws / counterSamples : -1):F1} prims_avg={(counterSamples > 0 ? sumPrims / counterSamples : -1):F0} counters={counterSamples}/{frames}");
         // The cross-check that this block really drew less: without it a flat reading could equally mean
         // "the knob is cheap" or "the knob never took effect".
@@ -1375,24 +1417,85 @@ public static class CombatAblationProbe
             await _tree.ToSignal(_tree, SceneTree.SignalName.ProcessFrame);
     }
 
-    // Main-thread CPU milliseconds, read from procfs. The main thread is the one wanted here because that is
-    // where Godot runs node _process and where the skeleton updates; the process-wide number comes along so a
-    // gain that shows up only in `all` can be seen for what it is (another thread). The main thread's tid
-    // equals the pid on Linux, so no thread enumeration is needed.
-    private static (double Main, double All) ReadCpuMillis()
+    // Process-wide CPU milliseconds (utime+stime for every thread). procfs, read TWICE per block - never per
+    // frame: a per-frame file operation on the wrong thread is exactly what this project's original combat
+    // spike turned out to be (the render thread fsync'ing the engine log).
+    private static double ReadProcessCpuMillis()
     {
         try
         {
-            if (_mainThreadTid == 0)
-                _mainThreadTid = System.Diagnostics.Process.GetCurrentProcess().Id;
-            double main = ParseCpuMillis(System.IO.File.ReadAllText($"/proc/self/task/{_mainThreadTid}/stat"));
-            double all = ParseCpuMillis(System.IO.File.ReadAllText("/proc/self/stat"));
-            return (main, all);
+            return ParseCpuMillis(System.IO.File.ReadAllText("/proc/self/stat"));
         }
         catch
         {
-            return (-1.0, -1.0);
+            return -1.0;
         }
+    }
+
+    // Per-thread totals, keyed by the name the threads themselves report. Why this exists: the first version
+    // read /proc/self/task/<pid>/stat as "the main thread" and returned 0.000 in 14/14 blocks, because on this
+    // APK the thread whose tid equals the pid is the idle Java main thread while Godot's loop runs elsewhere.
+    // Sweeping the task directory finds the real worker(s) by name instead of by assumption.
+    private static Dictionary<string, double> SnapshotThreadMillis()
+    {
+        var snapshot = new Dictionary<string, double>(StringComparer.Ordinal);
+        try
+        {
+            foreach (string directory in System.IO.Directory.GetDirectories("/proc/self/task"))
+            {
+                double millis = ParseCpuMillis(SafeReadText(directory + "/stat"));
+                if (millis < 0.0)
+                    continue;
+                string name = ThreadName(directory);
+                snapshot.TryGetValue(name, out double known);
+                snapshot[name] = known + millis;   // Godot names several threads identically; sum them
+            }
+        }
+        catch
+        {
+            // An empty snapshot costs this block its cpu_threads column, not its frame or GPU numbers.
+        }
+        return snapshot;
+    }
+
+    private static string SafeReadText(string path)
+    {
+        try
+        {
+            return System.IO.File.ReadAllText(path);
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    private static string ThreadName(string taskDirectory)
+    {
+        string name = SafeReadText(taskDirectory + "/comm").Trim();
+        return name.Length > 0 ? name : System.IO.Path.GetFileName(taskDirectory);
+    }
+
+    // The column is per frame so it is comparable with the frame_ms column at the same scale. A thread that
+    // appeared mid-block is skipped rather than counted: its baseline is unknown and an invented one would
+    // show up as a fake cost step. Negative deltas cannot happen for cumulative utime/stime, but a thread
+    // recycled under the same name could produce one, and it is reported rather than clamped away.
+    private static string DescribeThreadDelta(Dictionary<string, double> start, Dictionary<string, double> end, int frames)
+    {
+        if (frames <= 0 || start.Count == 0 || end.Count == 0)
+            return "unavailable";
+        var deltas = new List<KeyValuePair<string, double>>();
+        foreach (KeyValuePair<string, double> entry in end)
+        {
+            if (!start.TryGetValue(entry.Key, out double before))
+                continue;
+            deltas.Add(new KeyValuePair<string, double>(entry.Key, (entry.Value - before) / frames));
+        }
+        deltas.Sort((a, b) => b.Value.CompareTo(a.Value));
+        var printed = new List<string>();
+        for (int i = 0; i < deltas.Count && i < TopThreads; i++)
+            printed.Add($"{deltas[i].Key}={deltas[i].Value:F3}");
+        return string.Join("|", printed);
     }
 
     // utime+stime, in clock ticks (USER_HZ=100 here, so one tick = 10 ms: a 6 s block loses at most one tick,

@@ -29,11 +29,13 @@ namespace STS2Mobile.DevTools;
 // would attribute that drift to whichever knob ran first.
 //
 // The knobs: CPU/GPU particle amount=0; GPU process-material collision_mode=0 for EVERY GPU system in the
-// room (visual-preserving, and the direct test of "is the slime collision bug alive here on a surface the
-// vfx_particle_rigid_off valve cannot reach - that valve only rewrites NVfxParticleSystem._Ready");
-// SpineSlot nodes hidden; screen-reading-shader items hidden; and with +spine the whole SpineSprite hidden.
-// A census line reports collision_mode per GPU system before the first block, so the collision answer does
-// not depend on a block happening to read cheap.
+// room; CPU-particle collision_mode=0 as its own knob - CPU particles keep collision on the NODE, so a
+// GPU-only census proves nothing about them and the feelers are CPU systems; SpineSlot nodes hidden;
+// screen-reading-shader items hidden; and per owning creature either the sprite hidden (default, behind
+// +spine) or only its animation frozen (+lean), plus an all-roots freeze block outside lean mode. The census
+// line runs in every mode and prints collision_mode for both families, so "do the feelers collide?" is
+// answered from a number, not from which valve happens to be installed (vfx_particle_rigid_off rewrites only
+// NVfxParticleSystem._Ready, and that is a GPU-side lever anyway).
 //
 // Units, so this is not compared against the wrong baseline: gpu_avg_ms here is a block MEAN from the
 // viewport render-time query, while the 29.46-48.63 ms in F411 were per-frame STALL readings. The
@@ -94,10 +96,9 @@ public static class CombatAblationProbe
         public string Kind { get; }
         public List<Node> Matches = new List<Node>();
 
-        // Census only: every GPU particle system and every particle-collision/attractor node found in the
-        // room, so "is there an unpatched collision surface here" is answered from the log, not from a guess.
+        // Census only: every GPU particle system in the room, so "is there an unpatched collision surface
+        // here" is answered from the log instead of inferred from which block happened to be cheap.
         public List<Node> AllGpuInRoom = new List<Node>();
-        public List<Node> CollisionNodes = new List<Node>();
     }
 
     private static SceneTree _tree;
@@ -182,7 +183,7 @@ public static class CombatAblationProbe
             foreach (Knob knob in knobs)
                 PatchHelper.Log($"[VfxAblate] plan knob={knob.Name} kind={knob.Kind} matches={knob.Matches.Count} " +
                                 $"nodes={DescribeNodes(knob.Matches)}");
-            LogCollisionCensus(knobs);
+            LogCollisionCensus();
             LogSpineProperties(knobs);
 
             foreach (int index in BuildPlan(knobs.Count))
@@ -254,6 +255,7 @@ public static class CombatAblationProbe
     {
         var particles = new Knob("particles_off", "particles");
         var collision = new Knob("gpu_collision_off", "collision");
+        var cpuCollision = new Knob("cpu_particles_collision_off", "cpu_collision");
         var slots = new Knob("slot_nodes_hidden", "slots");
         var readers = new Knob("screen_readers_hidden", "screen_readers");
         var frozen = new Knob("spine_anim_frozen", "freeze");
@@ -269,8 +271,11 @@ public static class CombatAblationProbe
                 visualsRoots.Add(root);
         }
 
-        // Hiding a segment blanks part of the monster for 6 s, so it stays behind the +spine opt-in.
-        if (_spineKnobAllowed)
+        // One knob per owning creature, so "whose motion pays" is answerable instead of "the centipede pays".
+        // In lean mode these freeze the animation (nothing is hidden); outside lean they hide the sprite,
+        // which blanks part of the monster for 6 s and therefore stays behind the +spine opt-in.
+        bool groupHides = !_lean;
+        if (!groupHides || _spineKnobAllowed)
         {
             foreach (Node root in visualsRoots)
             {
@@ -284,15 +289,17 @@ public static class CombatAblationProbe
                         PatchHelper.Log($"[VfxAblate] visual groups capped at {MaxVisualGroups}, group {group} not ladderred.");
                         continue;
                     }
-                    knob = new Knob($"spine_off_{group}", "visuals");
+                    knob = groupHides ? new Knob($"spine_off_{group}", "visuals") : new Knob($"spine_freeze_{group}", "freeze");
                     perGroup[group] = knob;
                 }
                 knob.Matches.Add(root);
             }
         }
-        // The freeze knob draws everything and stops only the animation, so it is not gated behind +spine.
-        foreach (Node root in visualsRoots)
-            frozen.Matches.Add(root);
+        if (!_lean)
+        {
+            foreach (Node root in visualsRoots)
+                frozen.Matches.Add(root);
+        }
 
         foreach (Node node in Descendants(_walkRoot))
         {
@@ -304,9 +311,11 @@ public static class CombatAblationProbe
             }
             if (node.GetClass().StartsWith("GPUParticles", StringComparison.OrdinalIgnoreCase))
                 collision.AllGpuInRoom.Add(node);
-            if (node.GetClass().IndexOf("ParticlesCollision", StringComparison.OrdinalIgnoreCase) >= 0
-                || node.GetClass().IndexOf("ParticlesAttractor", StringComparison.OrdinalIgnoreCase) >= 0)
-                collision.CollisionNodes.Add(node);
+            // CPU particles keep collision on the NODE, not on a process material, so a GPU-only census reads
+            // zero and proves nothing about them. This is the feeler question asked directly.
+            if (IsParticles(node) && !node.GetClass().StartsWith("GPUParticles", StringComparison.OrdinalIgnoreCase)
+                && ReadNumericProp(node, "collision_mode") > 0.0)
+                cpuCollision.Matches.Add(node);
             if (node.GetClass().IndexOf("SpineSlot", StringComparison.OrdinalIgnoreCase) >= 0 && InsideAny(node, visualsRoots))
                 slots.Matches.Add(node);
             if (node is CanvasItem canvasItem && IsScreenReader(canvasItem))
@@ -323,6 +332,7 @@ public static class CombatAblationProbe
         var knobs = new List<Knob>();
         if (!_lean)
             knobs.AddRange(new[] { particles, collision, slots, readers });
+        knobs.Add(cpuCollision);
         foreach (Knob knob in perGroup.Values)
             knobs.Add(knob);
         knobs.Add(frozen);
@@ -563,6 +573,14 @@ public static class CombatAblationProbe
                         if (PatchCollisionOff(node))
                             touched++;
                         break;
+                    case "cpu_collision":
+                        Variant mode = node.Get("collision_mode");
+                        if (mode.VariantType != Variant.Type.Int)
+                            break;
+                        Pending.Add(new Restoration(node, "collision_mode", mode));
+                        node.Set("collision_mode", 0);
+                        touched++;
+                        break;
                     case "slots":
                     case "visuals":
                     case "screen_readers":
@@ -686,7 +704,20 @@ public static class CombatAblationProbe
         }
         if (target == null)
         {
-            PatchHelper.Log("[VfxAblate] no spine node to freeze (filter matched no Spine ancestor), freeze knob inert this fight.");
+            // Lean mode does not build the all-roots freeze block, but the lever question is still open, so
+            // find any live SpineSprite rather than skipping the discovery line.
+            foreach (Node node in Descendants(_walkRoot))
+            {
+                if (IsSpineSprite(node))
+                {
+                    target = node;
+                    break;
+                }
+            }
+        }
+        if (target == null)
+        {
+            PatchHelper.Log("[VfxAblate] no spine node to freeze (filter matched no SpineSprite), freeze knob inert this fight.");
             return;
         }
         var methods = new List<string>();
@@ -709,6 +740,16 @@ public static class CombatAblationProbe
                         $"update_mode={ReadProp(target, "update_mode")} time_scale={CallSafe(target, "get_time_scale")} " +
                         $"props={DescribeProperties(target)}");
         PatchHelper.Log($"[VfxAblate] spine_methods={string.Join(",", methods)}");
+        // The feelers are fxnode1..4, and those are SpineBoneNodes. Whether "just the feelers stop moving" is
+        // even addressable depends on what a bone node exposes, so dump one instead of guessing at it.
+        foreach (Node node in Descendants(_walkRoot))
+        {
+            if (node.GetClass().IndexOf("SpineBoneNode", StringComparison.OrdinalIgnoreCase) < 0)
+                continue;
+            PatchHelper.Log($"[VfxAblate] bone_node name={node.GetName()} class={node.GetClass()} " +
+                            $"parent={node.GetParent()?.GetName()} props={DescribeProperties(node)}");
+            return;
+        }
     }
 
     private static string CallSafe(Node node, string method)
@@ -744,42 +785,51 @@ public static class CombatAblationProbe
         }
     }
 
-    private static void LogCollisionCensus(List<Knob> knobs)
+    private static void LogCollisionCensus()
     {
-        Knob collision = null;
-        foreach (Knob knob in knobs)
-        {
-            if (knob.Kind == "collision")
-                collision = knob;
-        }
-        if (collision == null)
-            return;
-        int cpu = 0, gpu = 0, colliding = 0;
+        int cpu = 0, gpu = 0, gpuColliding = 0, cpuColliding = 0, collisionNodes = 0, reported = 0;
         foreach (Node node in Descendants(_walkRoot))
         {
+            string nativeClass = node.GetClass();
+            bool isGpu = nativeClass.StartsWith("GPUParticles", StringComparison.OrdinalIgnoreCase);
+            if (nativeClass.IndexOf("ParticlesCollision", StringComparison.OrdinalIgnoreCase) >= 0
+                || nativeClass.IndexOf("ParticlesAttractor", StringComparison.OrdinalIgnoreCase) >= 0)
+                collisionNodes++;
             if (!IsParticles(node))
                 continue;
-            if (node.GetClass().StartsWith("GPUParticles", StringComparison.OrdinalIgnoreCase))
+            string mode;
+            if (isGpu)
+            {
                 gpu++;
+                mode = ReadMaterialProp(node, "collision_mode");
+            }
             else
+            {
                 cpu++;
-        }
-        foreach (Node node in collision.AllGpuInRoom)
-        {
-            string mode = ReadMaterialProp(node, "collision_mode");
-            if (mode != "0" && mode != "n/a")
-                colliding++;
-            if (colliding <= MaxNamedMatches)
-                PatchHelper.Log($"[VfxAblate] gpu_system name={node.GetName()} class={node.GetClass()} " +
+                mode = ReadProp(node, "collision_mode");
+            }
+            bool colliding = mode != "0" && mode != "n/a";
+            if (colliding)
+            {
+                if (isGpu)
+                    gpuColliding++;
+                else
+                    cpuColliding++;
+            }
+            if (reported++ < MaxNamedMatches || colliding)
+            {
+                PatchHelper.Log($"[VfxAblate] {((isGpu) ? "gpu" : "cpu")}_system name={node.GetName()} class={nativeClass} " +
                                 $"amount={ReadProp(node, "amount")} lifetime={ReadProp(node, "lifetime")} " +
                                 $"emitting={ReadProp(node, "emitting")} preprocess={ReadProp(node, "preprocess")} " +
-                                $"collision_mode={mode} trap={ReadMaterialProp(node, "trap")} " +
-                                $"collision_base_width={ReadMaterialProp(node, "collision_base_width")} " +
-                                $"visibility_rect={ReadProp(node, "visibility_rect")} parent={node.GetParent()?.GetName()}");
+                                $"collision_mode={mode} trap={(isGpu ? ReadMaterialProp(node, "trap") : ReadProp(node, "trap"))} " +
+                                $"collision_base_width={ReadProp(node, "collision_base_width")} " +
+                                $"local_coords={ReadProp(node, "local_coords")} " +
+                                $"texture={System.IO.Path.GetFileNameWithoutExtension(TexturePath(node))} parent={node.GetParent()?.GetName()}");
+            }
         }
-        PatchHelper.Log($"[VfxAblate] census particles_cpu={cpu} particles_gpu={gpu} gpu_with_collision={colliding} " +
-                        $"collision_or_attractor_nodes={collision.CollisionNodes.Count} " +
-                        $"ladder_gpu_targets={collision.Matches.Count} rigid_valve_scope=NVfxParticleSystem._Ready");
+        PatchHelper.Log($"[VfxAblate] census particles_cpu={cpu} particles_gpu={gpu} gpu_with_collision={gpuColliding} " +
+                        $"cpu_with_collision={cpuColliding} collision_or_attractor_nodes={collisionNodes} " +
+                        $"rigid_valve_scope=NVfxParticleSystem._Ready");
     }
 
     // Visual-preserving on purpose: collision_mode=0 changes nothing about how the particles look, only
@@ -818,6 +868,25 @@ public static class CombatAblationProbe
         catch
         {
             return "n/a";
+        }
+    }
+
+    // -1 when the property does not exist or is not numeric, so a missing lever can never be read as "off".
+    private static double ReadNumericProp(Node node, string property)
+    {
+        try
+        {
+            Variant value = node.Get(property);
+            return value.VariantType switch
+            {
+                Variant.Type.Int => value.AsInt32(),
+                Variant.Type.Float => value.AsSingle(),
+                _ => -1.0,
+            };
+        }
+        catch
+        {
+            return -1.0;
         }
     }
 

@@ -44,6 +44,12 @@ public static class AndroidSettingsMerge
         "preload_scope_probe_enabled",
         "preload_scope_mode",
         "preload_act_unpin_previous",
+        // Rollback valves must survive the game's settings write: if the key is dropped it silently
+        // falls back to the compiled default on the next start, so "turn this off without a rebuild"
+        // would only hold until the first exit.
+        "vfx_particle_rigid_off",
+        "preload_vfx_pool_scope",
+        "preload_combat_gc_low_latency",
         "global_scale",
         "ui_font_size",
         "ui_font_scale_percent",

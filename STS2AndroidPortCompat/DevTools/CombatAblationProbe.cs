@@ -63,16 +63,21 @@ public static class CombatAblationProbe
 
     private sealed class Restoration
     {
-        public Restoration(Node node, string property, Variant original)
+        public Restoration(Node node, string property, Variant original, bool viaMethod = false)
         {
             Node = node;
             Property = property;
             Original = original;
+            ViaMethod = viaMethod;
         }
 
         public Node Node { get; }
         public string Property { get; }
         public Variant Original { get; }
+
+        // SpineSprite exposes some of its levers only as methods (set_time_scale), and writing them as if
+        // they were properties would throw at restore time - i.e. the node would stay frozen after the block.
+        public bool ViaMethod { get; }
     }
 
     private sealed class Knob
@@ -260,7 +265,7 @@ public static class CombatAblationProbe
         foreach (Node anchor in FindAnchors())
         {
             Node root = VisualRootOf(anchor);
-            if (root != null && root.GetClass().IndexOf("Spine", StringComparison.OrdinalIgnoreCase) >= 0)
+            if (root != null && IsSpineSprite(root))
                 visualsRoots.Add(root);
         }
 
@@ -363,18 +368,22 @@ public static class CombatAblationProbe
     }
 
     // The SpineSprite that draws this anchor's skeleton, or the anchor's own parent when the anchor is not
-    // inside a spine scene at all.
+    // inside a spine scene at all. "Spine" alone is not enough: SpineBoneNode/SpineSlotNode also match it, and
+    // the round that measured them proved hiding a bone node changes nothing at all (draws and primitives
+    // identical to baseline), so treating one as a drawing root would price a node that draws nothing.
     private static Node VisualRootOf(Node node)
     {
         Node current = node;
         while (current != null && GodotObject.IsInstanceValid(current) && !ReferenceEquals(current, _walkRoot))
         {
-            if (current.GetClass().IndexOf("Spine", StringComparison.OrdinalIgnoreCase) >= 0)
+            if (IsSpineSprite(current))
                 return current;
             current = current.GetParent();
         }
         return node.GetParent();
     }
+
+    private static bool IsSpineSprite(Node node) => node.GetClass().IndexOf("SpineSprite", StringComparison.OrdinalIgnoreCase) >= 0;
 
     private static bool InsideAny(Node node, HashSet<Node> roots)
     {
@@ -585,7 +594,10 @@ public static class CombatAblationProbe
                 continue;
             try
             {
-                entry.Node.Set(entry.Property, entry.Original);
+                if (entry.ViaMethod)
+                    entry.Node.Call(entry.Property, entry.Original);
+                else
+                    entry.Node.Set(entry.Property, entry.Original);
                 restored++;
             }
             catch
@@ -604,8 +616,30 @@ public static class CombatAblationProbe
     // are there collision/attractor nodes in the room" without waiting for a block to infer it.
     // Freezes the skeleton's animation while leaving every attachment drawn. Returns false when the node
     // accepts none of the levers, which the block line reports as ablated=0 rather than as a clean result.
+    //
+    // Order matters and is measured, not assumed: the property list this SpineSprite actually exposes has no
+    // "fps" and no writable "time_scale", so the property probes below are the fallback and process_mode is
+    // the last resort - process_mode=Disabled also stops child nodes, which would silently freeze the CPU
+    // particles living under the skeleton and mix two different costs into one block. The method pair
+    // get_time_scale/set_time_scale does exist on the class, so it is tried first: it stops only this
+    // sprite's animation while children keep processing.
     private static bool FreezeNode(Node node)
     {
+        if (node.HasMethod("get_time_scale") && node.HasMethod("set_time_scale"))
+        {
+            try
+            {
+                Variant current = node.Call("get_time_scale");
+                Pending.Add(new Restoration(node, "set_time_scale", current, viaMethod: true));
+                node.Call("set_time_scale", 0.0001f);
+                _freezeMethod = "set_time_scale(method)";
+                return true;
+            }
+            catch
+            {
+                // Fall through to the property levers.
+            }
+        }
         foreach (string property in FreezeProperties)
         {
             try
@@ -671,8 +705,22 @@ public static class CombatAblationProbe
         {
             methods.Add($"unavailable:{exception.GetType().Name}");
         }
-        PatchHelper.Log($"[VfxAblate] spine_node name={target.GetName()} class={target.GetClass()} props={DescribeProperties(target)}");
+        PatchHelper.Log($"[VfxAblate] spine_node name={target.GetName()} class={target.GetClass()} " +
+                        $"update_mode={ReadProp(target, "update_mode")} time_scale={CallSafe(target, "get_time_scale")} " +
+                        $"props={DescribeProperties(target)}");
         PatchHelper.Log($"[VfxAblate] spine_methods={string.Join(",", methods)}");
+    }
+
+    private static string CallSafe(Node node, string method)
+    {
+        try
+        {
+            return node.Call(method).ToString();
+        }
+        catch (Exception exception)
+        {
+            return $"unavailable:{exception.GetType().Name}";
+        }
     }
 
     private static string DescribeProperties(Node node)

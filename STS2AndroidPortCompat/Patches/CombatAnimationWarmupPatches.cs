@@ -53,7 +53,7 @@ public static class CombatAnimationWarmupPatches
 
             Callable.From(() =>
             {
-                _ = WarmupCombatAnimationsAsync(__instance, mode, GetWarmupFrames(), hitEffectWarmup);
+                CurrentRoomWarmup = WarmupCombatAnimationsAsync(__instance, mode, GetWarmupFrames(), hitEffectWarmup);
             }).CallDeferred();
         }
         catch (Exception exception)
@@ -61,6 +61,9 @@ public static class CombatAnimationWarmupPatches
             PatchHelper.Log($"Combat animation warmup scheduling failed: {exception.Message}");
         }
     }
+
+    // TASK-099: handle for CombatWarmupRevealGatePatches to hold room reveal until warmup completes.
+    internal static Task CurrentRoomWarmup;
 
     private static async Task WarmupCombatAnimationsAsync(NCombatRoom room, string mode, int frames, bool hitEffectWarmup)
     {

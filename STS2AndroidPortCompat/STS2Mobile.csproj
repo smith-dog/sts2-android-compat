@@ -11,6 +11,11 @@
   <PropertyGroup Condition="'$(Sts2Diag)' == 'true'">
     <DefineConstants>$(DefineConstants);STS2_DIAG</DefineConstants>
   </PropertyGroup>
+  <!-- TASK-099: target compile constants via a non-global property so CLI -p values
+       are not silently dropped by the DefineConstants global-property lock. -->
+  <PropertyGroup Condition="'$(CompatTargetConstants)' != ''">
+    <DefineConstants>$(DefineConstants);$(CompatTargetConstants)</DefineConstants>
+  </PropertyGroup>
   <!-- Build flavour, second half: ModEntry registers the per-frame recorder only under STS2_DIAG, but the
        probe classes themselves used to be compiled into every build, so a normal DLL still carried their IL.
        DevTools/ and the recorder are now diagnostics-only, which also makes any new file dropped into

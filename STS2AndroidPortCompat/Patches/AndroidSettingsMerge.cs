@@ -13,6 +13,7 @@ public static class AndroidSettingsMerge
     {
         "shader_compatibility_mode",
         "preload_enabled",
+        "preload_render_warmup_enabled",
         "preload_startup_common_enabled",
         "preload_startup_main_menu_enabled",
         "preload_menu_hotspots_enabled",
@@ -71,6 +72,8 @@ public static class AndroidSettingsMerge
         "quick_sl_enabled",
         "android_compat_pack_enabled",
         "android_volume_up_soft_keyboard",
+        "android_builtin_full_keyboard",
+        "android_floating_keyboard_enabled",
         "android_flip_screen_180",
         "android_screen_rotation_mode",
         "fullscreen_render_size",

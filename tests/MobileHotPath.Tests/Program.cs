@@ -13,13 +13,22 @@ internal static class Program
     private static void Main(string[] args)
     {
         var harmony = new Harmony("tests.mobile.hot-paths");
+        MobileInputPolicyPatches.Apply(harmony);
         MobileTooltipPatches.Apply(harmony);
         IntentAnimationPatches.Apply(harmony);
         TouchInputPatches.Apply(harmony);
+        MobileTapPreviewPatches.Apply(harmony);
+        MobileSelectionConfirmationPatches.Apply(harmony);
+        MerchantSelectionConfirmationPatches.Apply(harmony);
+        OS.Platform = "Android";
+        OS.MobileFeature = true;
+        NGame.Instance._EnterTree();
         TooltipTransitions();
         IntentTransitions();
         InputTransitions();
-        Console.WriteLine("PASS: tooltip mode/hold/rebuild/reparent/release, stable-frame allocation budget, intent visual changes and release-only input.");
+        ConsumerPolicyTests.Run();
+        CursorRecoveryTests.Run();
+        Console.WriteLine("PASS: tooltip/intent hot paths and consumer-visible touch, hardware, desktop and input-mode reset boundaries.");
     }
 
     private static void TooltipTransitions()

@@ -12,11 +12,31 @@ Build and stage into the Android shell:
 tools/android/build-port-mod.sh
 ```
 
-Compile the current v0.111.0 target against its original PC references:
+Compile the shared implementation for v0.111.1 stable/public and the retained
+v0.111.0 beta/public-beta target using the existing v0.111.0 original references:
 
 ```bash
 REFERENCE_FLAVOR=original-v0.111.0 tools/android/build-port-mod.sh
 ```
+
+Both metadata targets use `original-v0.111.0`, `STS2_ORIGINAL_V1110_*` and
+`STS2_TARGET_1110`; do not introduce an `original-v0.111.1` flavor or V1111
+environment variable. To build the installable v0.111.1 variant from the parent
+repository root, use:
+
+```bash
+(cd port-mod && ./tools/build-compat-matrix.sh --target v0.111.1)
+```
+
+The full family is `0.7.2-dev`. Its separate `v0.111.1` stable/`public` record
+matches original DLL SHA-256
+`3fb1fa1bf0249087b706a5d0f062a60579e2f5b08df4ee477ddd6f2607f654d5`;
+the existing `v0.111.0` beta/`public-beta` record remains unchanged. Their managed
+API, runtime IL and dependencies are equivalent, but archive imports without a
+recorded Steam branch need distinct target metadata so Workshop `auto` falls
+back to `public` for .1 and `public-beta` for .0. A recorded Steam payload branch
+still takes precedence. Desktop audit or native/headless ModelDb initialization
+does not certify Android UI/gameplay, ordinary MODs or LAN.
 
 Compile against another configured reference set, for example the legacy v0.106.1 target:
 
@@ -81,10 +101,14 @@ Startup/mod compatibility notes:
   are not reconstructed or dropped. Safe targets in the same PatchAll class stay
   immediate. Model-type patches are intentionally not deferred, because many
   mods need their `ModelDb.Init` prefixes installed before model construction.
-- `BaseLibCompatPatches` is intentionally the same degraded-mode workaround as
-  the reference launcher: `BaseLib.Utils.Patching.AsyncMethodCall.Create` is
-  prefix-disabled when BaseLib loads, so BaseLib's async hook state-machine
-  surgery is skipped while the rest of BaseLib can load.
+- `BaseLibCompatPatches` only prefix-disables
+  `BaseLib.Utils.Patching.AsyncMethodCall.Create`, retaining the existing async
+  state-machine hook workaround. `ExtendedSavePatches.Patch(Harmony)` is left
+  intact so BaseLib can register its JSON metadata and persist CardModifier and
+  other extended data. Already-lost save fields cannot be reconstructed.
+  `tests/BaseLibExtendedSave.Tests` exercises real, user-supplied BaseLib and game
+  assemblies in native Godot with separate disk-write/read processes; it does
+  not certify Android Mono or complete mod initialization.
 - `ModLoaderPatches` still rewrites `ModManager.Initialize` at the original
   `Path.Combine(..., "mods")` IL site, letting the game perform its normal
   recursive manifest scan, dependency sort, settings filtering, DLL/PCK load,
@@ -122,11 +146,13 @@ The LAN patch deliberately does not patch `MessageTypes.ToId`,
 `MessageTypes.TryGetMessageType`, or `NetMessageBus.TryDeserializeMessage`.
 The matching original game assembly remains the sole wire-protocol
 implementation, including its per-version and MOD-aware message ordering, so an
-Android peer uses the same codec as an unmodified PC peer. For v0.111.0 the
+Android peer uses the same codec as an unmodified PC peer. For v0.111.0 and v0.111.1 the
 compat layer supplies `PeerVersionInfo.LocalDefault()` when constructing the
 original host/client services, then leaves the original `HandshakeManager` in
 control of version, ModelDb hash, and MOD validation. Protocol-affecting MODs
 must still match on both peers.
+Sharing the implementation does not establish v0.111.0/v0.111.1 cross-version
+LAN support; the actual payload retains its own version and handshake checks.
 
 Player capacities above four remain experimental, but
 `Patches/ExtendedMultiplayerRoomPatches.cs` removes two deterministic vanilla
@@ -173,6 +199,17 @@ cache. Combat-state updates outside `UpdateIntent` remain visible, with the same
 before settings lookups and cache reflection metadata per actual runtime type.
 The reaction button owns global input routing only during an active press.
 
+`TouchInputPatches` also refreshes the current cursor image/hotspot after an
+Android mouse-targeting `Hidden` -> `Visible` transition in `NTargetingArrow`'s
+`StopDrawing` or its own declared `_ExitTree`. This addresses Godot 4.5.1 Android
+retaining the invisible pointer icon until another click. It invalidates only
+the game's cursor-image cache and invokes its existing `UpdateCursor`; it does
+not change mouse mode, native runtime, targeting behavior, or per-frame work.
+Touch policy, controller ownership, explicit cursor hiding and still-hidden
+outcomes are excluded. Older targets without their own exit callback do not
+patch the inherited Godot method. `MobileHotPath.Tests` covers successful and
+canceled targeting, scene exit, cursor overrides and these exclusion boundaries.
+
 Synthetic regressions live in `tests/MobileHotPath.Tests` (relative to the compat
 repository root). Supply `HarmonyReferenceDir` pointing to the packaged runtime
 DLLs; run both the default shape and `-p:LegacyIntent=true`. They exercise actual
@@ -195,6 +232,26 @@ between scenes and the existing frame waits for tree warmup. Cache reuse/ignore
 semantics, scope, settings and protection rules are unchanged. A single load may
 still block the frame. There is no shared background-request gate for startup;
 the runtime asynchronous resource queues and shader-node optimization remain.
+
+`preload_render_warmup_enabled` is an independent experimental path, off by
+default and gated only by the preload master switch. `RenderReplicaWarmup`
+extracts plain native draw nodes from off-tree VFX scenes and the live combat,
+submitting at most eight replicas per visible frame batch behind an opaque
+overlay. The original nodes never enter a tree or run Ready/Process/animation
+callbacks; off-tree instantiation may still execute constructors. Live animation,
+particles, transforms, visibility, materials and ownership remain untouched.
+Material/sampler inheritance stops at Godot canvas boundaries, and the special
+GPU particle setter that normalizes a default 3D process material is isolated.
+Supported cases include particle process/draw, rects, sprites, mesh/multimesh,
+lines, polygons, canvas groups, representative blend variants and a stock canvas
+light. Geometry is reduced; skeletons and runtime-generated geometry are skipped
+with diagnostics. Render-resource pins survive warmup-node destruction for the
+process lifetime; temporary source trees, particle buffers and overlay nodes do
+not. Reported submission/post-draw counts are not GPU-completion, compilation or
+disk-cache proof. This path does not play gameplay factories, instantiate all
+models, warm audio/JIT, sample all Spine clips or cover every shader variant.
+Older warmups and their defaults remain independent and can be switched off
+manually when testing this path alone.
 
 Shader compatibility uses enabled-only `SceneTree.NodeAdded` notifications and
 one coalesced idle pass after parent/child Ready callbacks, instead of recursive
@@ -230,26 +287,51 @@ inherited, and avoids equal-value setters/auto-size adjustments. Scaling and
 restoration use original base sizes without compounding on reentry; locale font
 fallback remains unchanged.
 
-`tests/FramePreparation.Tests` runs the production shader, queue, effect-pool and
-font-scaling code with the official Godot 4.5.1 .NET engine and packaged Harmony.
-Synthetic fixtures cover runtime resource failures, stale playback, bounded
-retention, cancellation, material isolation and font restoration. The removed
-startup background loader no longer has single-request/retrieval tests.
-Build with `HarmonyReferenceDir`, then
-launch Godot with `--headless --path tests/FramePreparation.Tests`; on Linux set
-`DOTNET_ROOT` to the .NET SDK root and `LD_PRELOAD=libgcc_s.so.1` for MonoMod's
-native unwinder. The malformed-resource error is expected before the final PASS.
+`tests/FramePreparation.Tests` runs the production shader, render-replica, queue,
+effect-pool and font-scaling code with Godot 4.5.1 .NET and packaged Harmony.
+Synthetic fixtures cover real draw pixels for independent shaders, off-tree
+callback isolation, inherited material/sampler boundaries, shared process-material
+isolation, bounded batches, cancellation and retained resources, plus runtime
+resource failures, stale playback, effect retention and font restoration.
+Build with `HarmonyReferenceDir`, then launch Godot with
+`--path tests/FramePreparation.Tests --rendering-method gl_compatibility --rendering-driver opengl3_es --audio-driver Dummy`.
+Do not use `--headless`: replica checks require a real renderer. On Linux without
+a display, use `LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a`; set `DOTNET_ROOT` to the SDK
+root and `LD_PRELOAD=libgcc_s.so.1` for MonoMod's native unwinder. The malformed
+resource error is expected before the final PASS. Desktop rendering is not an
+Android cold-cache performance certification.
 Optionally set `STS2_FRAME_REFERENCE_DLLS` to semicolon-separated local original
 DLL paths for read-only Cecil checks of queue IL and VFX factory/playback shapes;
 the harness never executes those game assemblies or includes commercial data.
 
-Touch preview compatibility now has a first-pass patch in
-`Patches/MobileTapPreviewPatches.cs`: when companion `touch_lift_preview` is
-true, tapping a playable hand card pins its hover preview; a second tap follows
-`touch_lift_retap_action` (`put_down`, `play`, or `none`).
+`Patches/MobileInputPolicyPatches.cs` switches the touch affordances according to
+real input activity, not connected devices. Hardware key-down, mouse clicks,
+wheel ticks or deliberate movement restore PC interaction; a new finger press
+restores the user's saved touch settings. An active pointer gesture retains its
+policy through the complete GUI release. Competing pointer streams and their
+residual releases cannot take over that gesture or click a second time.
+The Android `GodotInputSourceHost` signal is ordered before native dispatch;
+the receiver flushes the preceding source before updating provenance. When an
+`Unknown` boundary arrives (pause/focus reset), buffered events still flush
+under the preceding source while the lifecycle reset takes precedence over any
+uncommitted mode transition, clearing tracked hand-card previews via
+`MobileTapPreviewPatches.ResetForFocusLoss()` without restoring hover from the
+last emulated touch coordinate. Virtual
+keyboard/IME events do not switch policy, and touch-emulated or floating-button
+mouse events remain touch. No setting, polling or renderer change is introduced.
 
-Android input compatibility now has a first-pass patch in
-`Patches/AndroidInputCompatPatches.cs`: it maps the Android back action to game
-cancel/pause, emits synthetic right-clicks for two-finger inspect when
-`mobile_two_finger_inspect` is enabled, and normalizes trigger-axis controller
-input on Android.
+`Patches/MobileTapPreviewPatches.cs` pins a playable hand card when the current
+policy is touch and companion `touch_lift_preview` is true; a second tap follows
+`touch_lift_retap_action` (`put_down`, `play`, or `none`). Reward/shop confirmation
+and tooltip restrictions use the same policy. Switching clears stale selections
+and timers without playing cards, granting rewards or purchasing an item.
+`tests/MobileInputPolicy.Tests` covers ownership and deferred transitions;
+`tests/MobileHotPath.Tests` exercises all five production consumers with packaged
+Harmony, in both default and `-p:LegacyIntent=true` shapes.
+
+`Patches/AndroidInputCompatPatches.cs` maps Android Back to game cancel/pause,
+while physical Escape retains the game's real, rebindable press/release path.
+It also emits touch-marked right-clicks for two-finger inspect when
+`mobile_two_finger_inspect` is enabled and normalizes trigger-axis controller
+input on Android. Automatic touch/keyboard-mouse policy requires the current
+APK and full compat; offline bootstrap does not contain these interaction patches.

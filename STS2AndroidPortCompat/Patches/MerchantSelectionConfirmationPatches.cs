@@ -27,6 +27,8 @@ public static class MerchantSelectionConfirmationPatches
     private static readonly HashSet<NMerchantSlot> AllowedPurchases = new();
     private static readonly object AllowedPurchasesLock = new();
     private static readonly BindingFlags InstanceFlags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+    private static readonly MethodInfo SlotSelectedMethod = typeof(NMerchantSlot).GetMethod("OnSelected", InstanceFlags, null, Type.EmptyTypes, null)
+        ?? throw new MissingMethodException(typeof(NMerchantSlot).FullName, "OnSelected");
 
     public static void Apply(Harmony harmony)
     {
@@ -40,15 +42,20 @@ public static class MerchantSelectionConfirmationPatches
         PatchHelper.Patch(harmony, typeof(NMerchantSlot), "_GuiInput", prefix: PatchHelper.Method(typeof(MerchantSelectionConfirmationPatches), nameof(MerchantSlotGuiInputPrefix)));
         PatchHelper.Patch(harmony, typeof(NMerchantSlot), "OnMouseReleased", prefix: PatchHelper.Method(typeof(MerchantSelectionConfirmationPatches), nameof(MerchantSlotMouseReleasedPrefix)));
         PatchHelper.Patch(harmony, typeof(NMerchantSlot), "OnSelected", prefix: PatchHelper.Method(typeof(MerchantSelectionConfirmationPatches), nameof(MerchantSlotSelectedPrefix)));
-        PatchMerchantPurchaseMethod(harmony, typeof(NMerchantCard));
-        PatchMerchantPurchaseMethod(harmony, typeof(NMerchantRelic));
-        PatchMerchantPurchaseMethod(harmony, typeof(NMerchantPotion));
-        PatchMerchantPurchaseMethod(harmony, typeof(NMerchantCardRemoval));
     }
 
-    private static void PatchMerchantPurchaseMethod(Harmony harmony, Type slotType)
+    public static void ResetForInputModeChange()
     {
-        PatchHelper.Patch(harmony, slotType, "OnTryPurchase", prefix: PatchHelper.Method(typeof(MerchantSelectionConfirmationPatches), nameof(MerchantSlotTryPurchasePrefix)));
+        foreach (var entry in States)
+        {
+            if (GodotObject.IsInstanceValid(entry.Value.PendingPurchaseSlot))
+                entry.Value.PendingPurchaseSlot.ReleaseFocus();
+            entry.Value.PendingPurchaseSlot = null;
+            if (GodotObject.IsInstanceValid(entry.Value.ConfirmButton))
+                entry.Value.ConfirmButton.Disable();
+        }
+        lock (AllowedPurchasesLock)
+            AllowedPurchases.Clear();
     }
 
     public static void InventoryReadyPostfix(NMerchantInventory __instance)
@@ -70,6 +77,9 @@ public static class MerchantSelectionConfirmationPatches
     {
         try
         {
+            if (inputEvent is InputEventMouseButton or InputEventMouseMotion or InputEventScreenTouch or InputEventScreenDrag
+                && !MobileInputPolicyPatches.IsTouchPointerEvent(inputEvent))
+                return true;
             if (!ShouldConfirmSlotSelection(__instance, out var inventory))
                 return true;
             if (!inputEvent.IsActionPressed(MegaInput.select))
@@ -89,6 +99,8 @@ public static class MerchantSelectionConfirmationPatches
     {
         try
         {
+            if (!MobileInputPolicyPatches.IsTouchPointerEvent(inputEvent))
+                return true;
             if (!ShouldConfirmSlotSelection(__instance, out var inventory))
                 return true;
             if (GetField(__instance, "_isHovered") is not true || GetField(__instance, "_ignoreMouseRelease") is true)
@@ -126,31 +138,12 @@ public static class MerchantSelectionConfirmationPatches
         }
     }
 
-    public static bool MerchantSlotTryPurchasePrefix(NMerchantSlot __instance, ref Task __result)
-    {
-        try
-        {
-            if (!ShouldConfirmSlotSelection(__instance, out var inventory))
-                return true;
-            if (ConsumePurchaseAllowance(__instance))
-                return true;
-
-            SelectSlotForConfirmation(inventory, __instance);
-            __result = Task.CompletedTask;
-            PatchHelper.Log($"Merchant purchase intercepted for mobile confirmation: {__instance.GetType().Name}");
-            return false;
-        }
-        catch (Exception exception)
-        {
-            PatchHelper.Log($"Merchant mobile purchase confirmation failed; falling back to vanilla purchase: {exception.Message}");
-            return true;
-        }
-    }
-
     private static void EnsureConfirmButton(NMerchantInventory inventory)
     {
         try
         {
+            if (!IsEnabled())
+                return;
             var state = States.GetOrCreateValue(inventory);
             if (state.ConfirmButton != null && GodotObject.IsInstanceValid(state.ConfirmButton))
                 return;
@@ -197,6 +190,8 @@ public static class MerchantSelectionConfirmationPatches
 
     private static async void OnConfirmButtonReleased(NMerchantInventory inventory)
     {
+        if (!IsEnabled())
+            return;
         var state = GetState(inventory);
         var pendingPurchaseSlot = state?.PendingPurchaseSlot;
         ClearPendingSelection(inventory);
@@ -210,16 +205,12 @@ public static class MerchantSelectionConfirmationPatches
 
     private static async Task TryPurchaseNow(NMerchantSlot slot)
     {
-        var clearHoverTip = typeof(NMerchantSlot).GetMethod("ClearHoverTip", InstanceFlags);
-        clearHoverTip?.Invoke(slot, null);
-        var onTryPurchase = slot.GetType().GetMethod("OnTryPurchase", InstanceFlags)
-            ?? typeof(NMerchantSlot).GetMethod("OnTryPurchase", InstanceFlags);
-        var inventory = GetMerchantInventory(slot)?.Inventory;
+        // OnSelected owns the legacy dispatch and v0.113.0's synchronized
+        // Task<bool> purchase, including its original arguments and failure handling.
         AllowNextPurchase(slot);
         try
         {
-            if (onTryPurchase?.Invoke(slot, new object[] { inventory }) is Task task)
-                await task;
+            await (Task)SlotSelectedMethod.Invoke(slot, null);
         }
         finally
         {
@@ -266,7 +257,7 @@ public static class MerchantSelectionConfirmationPatches
 
     private static bool IsEnabled()
     {
-        return OS.HasFeature("mobile")
+        return MobileInputPolicyPatches.UseTouchControls
             && AndroidSettingsBridge.GetBool("mobile_selection_confirmation", true);
     }
 

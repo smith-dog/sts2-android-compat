@@ -7,7 +7,6 @@ using System.Threading.Tasks;
 using Godot;
 using HarmonyLib;
 using MegaCrit.Sts2.Core.Assets;
-using MegaCrit.Sts2.Core.Bindings.MegaSpine;
 using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.Helpers;
 using MegaCrit.Sts2.Core.Models;
@@ -27,28 +26,7 @@ public static class CombatAnimationWarmupPatches
     private const string ModeAll = "all";
     private const int MaxClipsPerCreature = 128;
 
-    // Total rendered poses one combat may spend (see the pose-budget comment in the warmup loop).
-    private const int MaxWarmupPoseFrames = 216;
-    private const int MinWarmupPosesPerClip = 2;
-
-    // Poses stepped between two presented frames. 1 = the original one-frame-per-pose pacing.
-    private const int PosesPerPresentedFrame = 2;
-
-    private static int ResolvePoseBudget(int requestedPoses, int plannedClips)
-    {
-        if (plannedClips <= 0 || requestedPoses <= 0)
-            return Math.Max(1, requestedPoses);
-        int affordable = MaxWarmupPoseFrames / plannedClips;
-        return Math.Max(MinWarmupPosesPerClip, Math.Min(requestedPoses, affordable));
-    }
-
     private static readonly ConditionalWeakTable<NCombatRoom, WarmupState> RoomStates = new();
-
-    // Handle for the in-flight warmup so the room reveal (CombatWarmupRevealGatePatches) can wait
-    // for it instead of fading the transition out underneath it.
-    internal static Task CurrentRoomWarmup;
-
-    private static NCombatRoom CurrentWarmupRoom;
 
     public static void Apply(Harmony harmony)
     {
@@ -63,7 +41,7 @@ public static class CombatAnimationWarmupPatches
                 return;
             string mode = GetWarmupMode();
             bool hitEffectWarmup = IsCombatHitEffectWarmupEnabled();
-            if (mode == ModeOff && !hitEffectWarmup)
+            if (mode == ModeOff && !hitEffectWarmup && !RenderWarmupPatches.IsEnabled)
                 return;
             if (__instance.Mode != CombatRoomMode.ActiveCombat)
                 return;
@@ -73,10 +51,10 @@ public static class CombatAnimationWarmupPatches
                 return;
             state.Started = true;
 
-            // Arm the handle synchronously: NTransition.RoomFadeIn can arrive before a deferred
-            // callable runs, and an unarmed gate would let the reveal fade out mid-warmup.
-            CurrentWarmupRoom = __instance;
-            CurrentRoomWarmup = WarmupCombatAnimationsAsync(__instance, mode, GetWarmupFrames(), hitEffectWarmup);
+            Callable.From(() =>
+            {
+                _ = WarmupCombatAnimationsAsync(__instance, mode, GetWarmupFrames(), hitEffectWarmup);
+            }).CallDeferred();
         }
         catch (Exception exception)
         {
@@ -93,14 +71,15 @@ public static class CombatAnimationWarmupPatches
         int warmedHitEffects = 0;
         int warmedHitAudio = 0;
         int failedHitEffects = 0;
-        ulong previewMs = 0;
-        ulong poseMs = 0;
-        int plannedClips = 0;
-        int posesPerClip = 0;
         try
         {
             await WaitForFramesAsync(2);
             if (!IsActiveRoom(room))
+                return;
+
+            if (RenderWarmupPatches.IsEnabled)
+                await RenderWarmupPatches.RunCombatAsync(room, () => IsActiveRoom(room));
+            if (!IsActiveRoom(room) || (mode == ModeOff && !hitEffectWarmup))
                 return;
 
             var creatures = room.CreatureNodes
@@ -110,83 +89,46 @@ public static class CombatAnimationWarmupPatches
                 return;
 
             PatchHelper.Log($"Combat animation warmup begin: mode={mode} creatures={creatures.Length:N0} frames={frames:N0} hit_effects={hitEffectWarmup}.");
-            ColorRect warmupMask = null;
-            if (CombatWarmupRevealGatePatches.IsTransitionCovering())
-            {
-                // The game's own transition already covers the room and the reveal is gated on this
-                // task, so an extra full-screen cover would only add a second black phase.
-                Diag($"step=cover=game_transition t={Time.GetTicksMsec()}");
-            }
-            else
-            {
-                Diag($"step=mask_begin {CombatWarmupRevealGatePatches.DescribeCoverState()}");
-                warmupMask = CreateWarmupMask(room);
-                Diag($"step=mask_done created={warmupMask != null}");
-                if (warmupMask == null)
-                    return;
+            ColorRect warmupMask = CreateWarmupMask(room);
+            if (warmupMask != null)
                 await WaitForFramesAsync(1);
-            }
+            if (warmupMask == null)
+                return;
             try
             {
                 if (mode != ModeOff)
                 {
-                    // Pose budget: hold time measures at ~19-26ms per rendered pose, so a 3-4 creature
-                    // fight at 12 poses per clip (29-32 clips) runs 6.5-7.6s while a 2 creature fight
-                    // (13-19 clips) runs ~4s. Spend a fixed total per fight instead: small fights keep
-                    // the requested pose count, big fights get fewer poses per clip.
-                    var plan = new List<(NCreature Creature, string[] Clips)>();
-                    plannedClips = 0;
                     foreach (NCreature creature in creatures)
                     {
                         if (!IsActiveRoom(room) || !IsWarmableCreature(creature))
                             continue;
+                        SpineWarmupPreview preview = null;
                         try
                         {
-                            string[] names = CollectWarmupAnimationNames(creature, mode);
-                            Diag($"step=names_collected creature={DescribeCreature(creature)} clips={names.Length}");
-                            if (names.Length == 0)
-                                continue;
-                            plan.Add((creature, names));
-                            plannedClips += names.Length;
-                        }
-                        catch (Exception exception)
-                        {
-                            failedClips++;
-                            PatchHelper.Log($"Combat animation warmup skipped creature={DescribeCreature(creature)}: {exception.GetType().Name}: {exception.Message}");
-                        }
-                    }
-                    int poses = ResolvePoseBudget(frames, plannedClips);
-                    posesPerClip = poses;
-                    PatchHelper.Log($"Combat animation warmup plan: creatures={plan.Count:N0} clips={plannedClips:N0} poses_per_clip={poses:N0} requested={frames:N0} budget={MaxWarmupPoseFrames:N0}.");
-
-                    foreach ((NCreature creature, string[] animationNames) in plan)
-                    {
-                        if (!IsActiveRoom(room) || !IsWarmableCreature(creature))
-                            continue;
-                        Node2D preview = null;
-                        try
-                        {
-                            ulong previewStarted = Time.GetTicksMsec();
-                            preview = CreateSpinePreview(room, creature);
-                            previewMs += Time.GetTicksMsec() - previewStarted;
+                            preview = SpineWarmupPreview.Create(creature.Visuals?.SpineBody?.BoundObject as Node2D);
                             if (preview == null)
                                 continue;
+                            string[] animationNames = CollectWarmupAnimationNames(preview, creature, mode);
+                            if (animationNames.Length == 0)
+                                continue;
+                            Transform2D globalTransform = preview.Node.Transform;
+                            room.AddChild(preview.Node);
+                            preview.Node.GlobalTransform = globalTransform;
                             await WaitForFramesAsync(2);
-                            Diag("step=preview_frames_settled");
+                            if (!IsActiveRoom(room) || !IsValid(preview.Node) || !preview.Node.IsInsideTree() || preview.Node.IsQueuedForDeletion())
+                                continue;
                             warmedCreatures++;
                             if (IsPreloadDebugEnabled())
                                 PatchHelper.Log($"Combat animation warmup creature={DescribeCreature(creature)} isolated_clips=[{DescribeList(animationNames)}].");
-                            ulong poseStarted = Time.GetTicksMsec();
                             foreach (string animationName in animationNames)
                             {
-                                if (!IsActiveRoom(room) || !IsValid(preview) || !preview.IsInsideTree())
+                                if (!IsActiveRoom(room) || !IsValid(preview.Node) || !preview.Node.IsInsideTree() || preview.Node.IsQueuedForDeletion())
                                     break;
-                                if (await WarmAnimationClipAsync(room, preview, animationName, poses))
+                                if (await WarmAnimationClipAsync(room, preview, animationName, frames))
                                     warmedClips++;
                                 else
                                     failedClips++;
                             }
-                            poseMs += Time.GetTicksMsec() - poseStarted;
                         }
                         catch (Exception exception)
                         {
@@ -195,11 +137,7 @@ public static class CombatAnimationWarmupPatches
                         }
                         finally
                         {
-                            Diag($"step=freeing_preview creature={DescribeCreature(creature)} valid={IsValid(preview)}");
-                            ulong freeStarted = Time.GetTicksMsec();
-                            FreeWarmupNode(preview);
-                            previewMs += Time.GetTicksMsec() - freeStarted;
-                            Diag("step=preview_freed");
+                            preview?.Dispose();
                             await WaitForFramesAsync(1);
                         }
                     }
@@ -217,19 +155,11 @@ public static class CombatAnimationWarmupPatches
                     await WaitForFramesAsync(1);
             }
 
-            PatchHelper.Log($"Combat animation warmup complete: mode={mode} isolated=true creatures={warmedCreatures:N0}/{creatures.Length:N0} clips={warmedClips:N0} clip_failed={failedClips:N0} hit_effects={warmedHitEffects:N0} hit_audio={warmedHitAudio:N0} hit_effect_failed={failedHitEffects:N0} poses_per_clip={posesPerClip:N0} preview_ms={previewMs:N0} pose_ms={poseMs:N0} elapsed={Time.GetTicksMsec() - started:N0}ms.");
+            PatchHelper.Log($"Combat animation warmup complete: mode={mode} isolated=true creatures={warmedCreatures:N0}/{creatures.Length:N0} clips={warmedClips:N0} clip_failed={failedClips:N0} hit_effects={warmedHitEffects:N0} hit_audio={warmedHitAudio:N0} hit_effect_failed={failedHitEffects:N0} elapsed={Time.GetTicksMsec() - started:N0}ms.");
         }
         catch (Exception exception)
         {
             PatchHelper.Log($"Combat animation warmup failed: {exception}");
-        }
-        finally
-        {
-            if (ReferenceEquals(CurrentWarmupRoom, room))
-            {
-                CurrentWarmupRoom = null;
-                CurrentRoomWarmup = null;
-            }
         }
     }
 
@@ -487,100 +417,31 @@ public static class CombatAnimationWarmupPatches
         }
     }
 
-    // Duplicate() copies a node's internal children as regular children, so the preview's
-    // object graph no longer matches what the native SpineSprite holds references to: freeing
-    // those copies crashed the process on the preview's first rendered frame. Keeping the graph
-    // intact and only stopping the copies from drawing/processing avoids that, while the
-    // preview SpineSprite itself stays visible so the warmup really reaches the renderer.
-    private static void SuppressPreviewChildren(Node preview)
+    private static async Task<bool> WarmAnimationClipAsync(NCombatRoom room, SpineWarmupPreview preview, string animationName, int frames)
     {
-        foreach (Node child in preview.GetChildren())
-        {
-            if (child is CanvasItem canvasItem)
-                canvasItem.Hide();
-            child.ProcessMode = Node.ProcessModeEnum.Disabled;
-        }
-    }
-
-    private static Node2D CreateSpinePreview(NCombatRoom room, NCreature creature)
-    {
-        if (creature.Visuals?.SpineBody?.BoundObject is not Node2D source
-            || !IsValid(source) || !source.IsClass("SpineSprite"))
-            return null;
-        // No scripts, signal connections, groups, or scene re-instantiation.
-        // Only the native visual is copied; never clone NCreature or its animator.
-        Diag($"step=duplicate_begin creature={DescribeCreature(creature)} source_children={source.GetChildCount()}");
-        var preview = source.Duplicate() as Node2D;
-        if (preview == null)
-            return null;
-        Diag($"step=duplicate_done preview_children={preview.GetChildCount()} inside_tree={preview.IsInsideTree()}");
-        try
-        {
-            SuppressPreviewChildren(preview);
-            Diag($"step=preview_children_suppressed remaining={preview.GetChildCount()}");
-            preview.ZIndex = 0;
-            preview.ZAsRelative = false;
-            room.AddChild(preview);
-            Diag("step=preview_added_to_room");
-            preview.GlobalTransform = source.GlobalTransform;
-            Diag("step=preview_transform_set");
-            return preview;
-        }
-        catch
-        {
-            FreeWarmupNode(preview);
-            throw;
-        }
-    }
-
-    private static async Task<bool> WarmAnimationClipAsync(NCombatRoom room, Node2D preview, string animationName, int frames)
-    {
-        if (!IsActiveRoom(room) || !IsValid(preview) || !preview.IsInsideTree())
+        if (!IsActiveRoom(room) || !IsValid(preview.Node) || !preview.Node.IsInsideTree() || preview.Node.IsQueuedForDeletion())
             return false;
-        try
+        float duration = preview.Play(animationName, IsLoopingAnimationName(animationName));
+        int samples = Math.Max(1, frames);
+        for (int i = 0; i < samples; i++)
         {
-            using var stateValue = preview.Call("get_animation_state");
-            using var skeletonValue = preview.Call("get_skeleton");
-            using GodotObject state = stateValue.AsGodotObject();
-            using GodotObject skeleton = skeletonValue.AsGodotObject();
-            if (state == null || skeleton == null)
+            if (!IsActiveRoom(room) || !IsValid(preview.Node) || !preview.Node.IsInsideTree() || preview.Node.IsQueuedForDeletion())
                 return false;
-            using var trackValue = state.Call("set_animation", animationName, IsLoopingAnimationName(animationName), 0);
-            using GodotObject track = trackValue.AsGodotObject();
-            if (track == null)
-                return false;
-            track.Call("set_mix_duration", 0f).Dispose();
-            float duration = track.Call("get_animation_end").AsSingle();
-            int samples = Math.Max(1, frames);
-            for (int i = 0; i < samples; i++)
+            float trackTime = 0f;
+            if (duration > 0.001f)
             {
-                if (!IsActiveRoom(room) || !IsValid(preview) || !preview.IsInsideTree())
-                    return false;
-                if (duration > 0.001f)
-                {
-                    float ratio = samples == 1 ? 0.05f : (float)i / Math.Max(1, samples - 1);
-                    track.Call("set_track_time", Math.Min(duration - 0.001f, Math.Max(0f, duration * ratio))).Dispose();
-                }
-                state.Call("update", 0f).Dispose();
-                state.Call("apply", skeleton).Dispose();
-                // The hold is paid in presented frames (measured 26-39ms per pose at p50 frame time
-                // ~26.5ms), not in poses: step the pose every iteration, present every Nth one.
-                if (samples == 1 || (i + 1) % PosesPerPresentedFrame == 0 || i == samples - 1)
-                    await WaitForFramesAsync(1);
+                float ratio = samples == 1 ? 0.05f : (float)i / Math.Max(1, samples - 1);
+                trackTime = Math.Min(duration - 0.001f, Math.Max(0f, duration * ratio));
             }
-            return true;
+            preview.Sample(trackTime);
+            await WaitForFramesAsync(1);
         }
-        catch (Exception exception)
-        {
-            if (IsPreloadDebugEnabled())
-                PatchHelper.Log($"Isolated combat animation warmup skipped clip={animationName}: {exception.GetType().Name}: {exception.Message}");
-            return false;
-        }
+        return IsActiveRoom(room) && IsValid(preview.Node) && preview.Node.IsInsideTree() && !preview.Node.IsQueuedForDeletion();
     }
 
-    private static string[] CollectWarmupAnimationNames(NCreature creature, string mode)
+    private static string[] CollectWarmupAnimationNames(SpineWarmupPreview preview, NCreature creature, string mode)
     {
-        var names = CollectAllAnimationNames(creature);
+        IEnumerable<string> names = preview.GetAnimationNames();
         if (mode == ModeSafe)
             names = names.Where(name => IsSafeCombatAnimationName(creature, name));
         return names
@@ -590,43 +451,6 @@ public static class CombatAnimationWarmupPatches
             .ThenBy(name => name, StringComparer.Ordinal)
             .Take(MaxClipsPerCreature)
             .ToArray();
-    }
-
-    private static IEnumerable<string> CollectAllAnimationNames(NCreature creature)
-    {
-        MegaSprite sprite = creature.Visuals?.SpineBody;
-        MegaSkeleton skeleton = sprite?.GetSkeleton();
-        MegaSkeletonDataResource data = skeleton?.GetData();
-        Diag($"step=skeleton_data creature={DescribeCreature(creature)} has_data={data != null}");
-        if (data == null)
-            yield break;
-
-        Godot.Collections.Array<GodotObject> animations;
-        try
-        {
-            animations = (Godot.Collections.Array<GodotObject>)data.BoundObject.Call("get_animations");
-        }
-        catch (Exception exception)
-        {
-            if (IsPreloadDebugEnabled())
-                PatchHelper.Log($"Combat animation list unavailable creature={DescribeCreature(creature)}: {exception.Message}");
-            yield break;
-        }
-
-        foreach (GodotObject animation in animations)
-        {
-            string name = null;
-            try
-            {
-                name = animation?.Call("get_name").AsString();
-            }
-            catch
-            {
-                name = null;
-            }
-            if (!string.IsNullOrWhiteSpace(name))
-                yield return name;
-        }
     }
 
     private static bool IsWarmableCreature(NCreature creature)
@@ -750,7 +574,7 @@ public static class CombatAnimationWarmupPatches
     {
         if (!AndroidSettingsBridge.GetBool("preload_enabled", true))
             return ModeOff;
-        string value = AndroidSettingsBridge.GetString("preload_combat_animation_warmup_mode", ModeAll).Trim().ToLowerInvariant();
+        string value = AndroidSettingsBridge.GetString("preload_combat_animation_warmup_mode", ModeOff).Trim().ToLowerInvariant();
         return value switch
         {
             "safe" or "current_room_safe" or "room_safe" => ModeSafe,
@@ -774,12 +598,6 @@ public static class CombatAnimationWarmupPatches
     }
 
     private static bool IsPreloadDebugEnabled() => AndroidSettingsBridge.GetBool("preload_debug_enabled", false);
-
-    private static void Diag(string message)
-    {
-        if (IsPreloadDebugEnabled())
-            PatchHelper.Log($"[WarmupDiag] {message}");
-    }
 
     private static string DescribeCreature(NCreature creature)
     {

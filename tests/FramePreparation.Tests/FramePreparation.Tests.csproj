@@ -5,9 +5,12 @@
     <Nullable>disable</Nullable>
     <DefineConstants>$(DefineConstants);NATIVE_GODOT</DefineConstants>
     <DefineConstants Condition="'$(LegacyTreasureShape)' == 'true'">$(DefineConstants);LEGACY_TREASURE_SHAPE</DefineConstants>
+    <DefineConstants Condition="'$(TreasureHolderLayoutShape)' == 'true'">$(DefineConstants);TREASURE_HOLDER_LAYOUT_SHAPE</DefineConstants>
+    <DefineConstants Condition="'$(Sts2Target1130)' == 'true'">$(DefineConstants);STS2_TARGET_1130</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../STS2AndroidPortCompat/Patches/ShaderCompatibilityPatches.cs" Link="ShaderCompatibilityPatches.cs" />
+    <Compile Include="../../STS2AndroidPortCompat/Patches/RenderReplicaWarmup.cs" Link="RenderReplicaWarmup.cs" />
     <Compile Include="../../STS2AndroidPortCompat/Patches/CombatVfxPoolPatches.cs" Link="CombatVfxPoolPatches.cs" />
     <Compile Include="../../STS2AndroidPortCompat/Patches/RuntimeAssetLoadingPatches.cs" Link="RuntimeAssetLoadingPatches.cs" />
     <Compile Include="../../STS2AndroidPortCompat/Patches/AndroidFontSizeScaler.cs" Link="AndroidFontSizeScaler.cs" />
@@ -16,6 +19,7 @@
     <Compile Include="../../STS2AndroidPortCompat/Patches/ExtendedMultiplayerRoomPatches.cs" Link="ExtendedMultiplayerRoomPatches.cs" />
     <Compile Include="../ExtendedMultiplayerRoom.Tests/Runner/Stubs.cs" Link="TreasureRoomFixtures.cs" />
     <Compile Include="../ExtendedMultiplayerRoom.Tests/Runner/Program.cs" Link="TreasureRoomScenarios.cs" />
+    <EmbeddedResource Include="../../overlay/shaders/mobile_compat/scry_reveal_compat.gdshader" LogicalName="CrystalSphereRevealShader" />
     <Reference Include="0Harmony"><HintPath>$(HarmonyReferenceDir)/0Harmony.dll</HintPath></Reference>
     <Reference Include="MonoMod.Core"><HintPath>$(HarmonyReferenceDir)/MonoMod.Core.dll</HintPath></Reference>
     <Reference Include="MonoMod.Utils"><HintPath>$(HarmonyReferenceDir)/MonoMod.Utils.dll</HintPath></Reference>

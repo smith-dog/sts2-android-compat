@@ -117,6 +117,22 @@ Current implementation (`STS2AndroidPortCompat`):
   Known `AssetCache.GetMaterial()` and `NCard.Reload()` repair paths explicitly
   bind replacement material copies; the current integration exposes no generic
   late-material helper, so callers must not assume arbitrary dynamic assignments
+- Crystal Sphere keeps the compatibility shader enabled while rebinding both
+  `NCrystalSphereMask`'s cached material and its displayed material during the
+  deferred replacement. Cell-fade parameters and time continue to reach the same
+  copy, including when compatibility is enabled after cells were already revealed.
+  Native pixel regression coverage is in `tests/FramePreparation.Tests`.
+- The same shader-compatibility switch enables a narrow Android/Maleoon workaround
+  only with the actual `gl_compatibility` renderer. At `NEnergyCounter.Create()`
+  return, before tree entry, the known built-in Ironclad front energy-ember emitter
+  receives a shallow `ParticleProcessMaterial` copy with only turbulence disabled.
+  Original scene identities, embedded material provenance, one-shot playback and
+  absence of a custom particle script are required. Shared materials, other emitters,
+  particle counts/timing and combat logic stay unchanged; custom MOD resources and
+  Vulkan/non-Maleoon runtimes are excluded. Repeated settings application is
+  idempotent; disabling stops future replacements but restoring existing copies
+  requires restarting the game. Native boundaries are covered by
+  `tests/FramePreparation.Tests`; desktop OpenGL does not certify Huawei drivers.
 - Inline VisualShader resources with no stable resource path are handled only by
   an exact generated-code SHA-256 allowlist plus a built-in source identity prefix
   (`res://scenes/`, `res://images/`, or `res://shaders/`). `res://mods/`,
@@ -134,6 +150,10 @@ Current implementation (`STS2AndroidPortCompat`):
   for releases outside the play zone / untargeted releases.
 - `MobileTapPreviewPatches` adds a first-pass tap-to-lift card preview flow using
   companion `touch_lift_preview` / `touch_lift_retap_action` settings.
+  Rejected untargeted play-zone taps and play-configured retaps reuse the payload's
+  localized failure dialogue and thought bubble, then lower the card instead of
+  re-pinning it. Residual hover is suppressed until exit; an explicit new selection
+  can play normally once resources are sufficient. Regression: `tests/MobileHotPath.Tests`.
 - `MobileReactionButtonPatches` injects the Android reaction-wheel button while
   reusing the payload's reaction synchronizer. Android detection accepts either
   the mobile feature tag or the Android OS name, and networking lifecycle hooks
@@ -182,9 +202,9 @@ Current implementation (`STS2AndroidPortCompat`):
   serialization/deserialization untouched. It adds configured compatibility
   mod names to multiplayer checks, honors persistent/custom LAN player IDs,
   replaces the no-Steam join screen with host/port input, and hosts ENet games
-  with the configured player capacity. The v0.111 target passes
+  with the configured player capacity. The v0.111.0 and v0.111.1 targets pass
   `PeerVersionInfo.LocalDefault()` into the original host/client services and
-  lets the original transport-level `HandshakeManager` own version, ModelDb
+  let the original transport-level `HandshakeManager` own version, ModelDb
   hash, and MOD compatibility validation.
 - In-game Android settings expose the launcher's display refresh-rate modes:
   `android_display_refresh_rate_mode=high/60hz/system`, with high refresh as the
@@ -211,10 +231,22 @@ Current implementation (`STS2AndroidPortCompat`):
 - Learned warm assets use one atomic schema-2 snapshot capped at 512 paths and
   scoped to the launch profile, payload/compat assemblies, and ordered loaded-MOD
   identities/file metadata. Unscoped legacy lists or mismatched contexts are relearned.
-- Optional combat animation warmup samples a separate native `SpineSprite` clone
-  without scripts, signal connections, groups, or child autoplay nodes. It never
-  triggers or rewinds the live creature animator; trigger-driven VFX/audio are no
-  longer covered by animation warmup. Unsupported Spine APIs skip the preview.
+- Optional combat animation warmup constructs a fresh native `SpineSprite` via
+  `ClassDB.Instantiate`, sharing read-only data/materials and copying the current
+  skin attachment map and render properties. Spine owns its skeleton, state and
+  mesh children: never `Duplicate()` then strip children, or free meshes separately.
+  Scripts, game signals and child audio/particles are not copied. Temporary and
+  preview-only bindings are released on the Godot main thread; source/shared
+  bindings stay borrowed, and tree exit stops later sampling before root disposal.
+  It never triggers or rewinds the live creature animator; trigger-driven VFX/audio
+  remain outside animation warmup. Unsupported Spine APIs skip the preview. Existing
+  animation/hit-effect settings and defaults are unchanged. Native rendered regression:
+  `tests/SpineWarmup.Tests/run-native.sh` (`GODOT`, `DOTNET`, `SPINE_EXTENSION_DIR`);
+  provide Godot 4.5.1 mono, .NET 9 and the official Spine 4.2 extension separately,
+  plus Xvfb/Mesa on display-less Linux. Synthetic skeleton/atlas and generated artwork
+  exercise real pixels, skin/state isolation, interruption and GC; no game files.
+  Spine's [runtime license](https://esotericsoftware.com/spine-runtimes-license),
+  not MIT, applies to the supplied native extension; do not commit its binaries.
 - Known Waterfall Giant/Orobas backgrounds only bound excessive preprocessing of
   standard continuous ambient particles to one lifetime plus the original phase.
   Burst, one-shot, trail, sub-emitter, custom-material and long-lived effects remain
@@ -243,10 +275,28 @@ export STS2_ORIGINAL_V1090_REFERENCE_DIR=/path/to/original-v0.109.1/bin/Debug
 export STS2_ORIGINAL_V1100_REFERENCE_DIR=/path/to/original-v0.110.1/bin/Debug
 ./tools/build-compat-matrix.sh --target v0.110.0
 
-# Current v0.111.0 public-beta API/handshake target.
+# Separate v0.111.1 stable/public and v0.111.0 beta/public-beta metadata targets.
+# Both reuse original-v0.111.0 + STS2_TARGET_1110 and the existing v0.111.0 references.
 export STS2_ORIGINAL_V1110_REFERENCE_DIR=/path/to/original-v0.111.0/bin/Debug
+./tools/build-compat-matrix.sh --target v0.111.1
 ./tools/build-compat-matrix.sh --target v0.111.0
+
+# Shared v0.113.x public-beta target; retain the V1130 name and use the latest v0.113.1 gate.
+export STS2_ORIGINAL_V1130_REFERENCE_DIR=/path/to/original-v0.113.1/data_sts2_windows_x86_64
+./tools/build-compat-matrix.sh --target v0.113.0
+
+# Current v0.114.0 public-beta target, using the same patch paths but its own reference.
+export STS2_ORIGINAL_V1140_REFERENCE_DIR=/path/to/original-v0.114.0/data_sts2_windows_x86_64
+./tools/build-compat-matrix.sh --target v0.114.0
 ```
+
+The full family uses `compat_version=0.7.3-dev` and contains 11 active targets. The `v0.111.1` target declares `versions=["v0.111.1"]`, `channel=stable`, `steam_branch=public`, `source=original_pc_reference_v0.111.1`, and original `sts2.dll` SHA-256 `3fb1fa1bf0249087b706a5d0f062a60579e2f5b08df4ee477ddd6f2607f654d5`. The existing `v0.111.0` beta/`public-beta` record stays unchanged. Both targets reuse the existing v0.111.0 V1110 references, `reference_flavor=original-v0.111.0` and `compile_constants=["STS2_TARGET_1110"]`; no new flavor, V1111 environment variable or runtime branch is needed.
+
+The v0.111.0/v0.111.1 managed API, runtime IL and dependencies are equivalent; build identities, release metadata and one patch-notes PCK resource differ. Separate metadata is still required: Workshop `auto` prefers a recorded Steam payload branch, then falls back to the selected target's `steam_branch` when an archive import has no such source. Keeping v0.111.1/`public` separate avoids incorrectly falling back to v0.111.0's `public-beta`. Desktop audit and native/headless ModelDb initialization do not certify Android UI/gameplay, ordinary MODs or LAN, nor establish v0.111.0/v0.111.1 cross-version LAN support. Each target continues using its actual payload's original handshake and message tables.
+
+The stable `v0.113.0` target id displays as `STS2 v0.113.x` and supports both v0.113.0 and v0.113.1 by version and exact DLL SHA. v0.113.1 changes gameplay, saves and tooltip APIs, but retains the contracts used by this variant and the same scene/material/shader entries. Shared Android compatibility does not imply ordinary MOD API equivalence or cross-version LAN support.
+
+Steam `public-beta` build `26909018` identifies itself as **v0.114.0**, not v0.113.2. It has a separate target and `original-v0.114.0` compile gate in the same family pack; the v0.113.x target is unchanged. It reuses `STS2_TARGET_1130` without additional patches: the original game still handles hotkey ownership, relic voting rounds, and LAN handshake/messages. Use a v0.114.0 payload and version-matched mods.
 
 `tools/build-compat-pack.sh` is the legacy schema-1 path; use it only when also providing a matching `COMPAT_MANIFEST`.
 

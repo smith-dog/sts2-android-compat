@@ -16,7 +16,7 @@ public partial class Main : Node
         {
             CheckOriginalContracts();
             var harmony = new Harmony("sts2.frame-preparation.native-tests");
-            // Exercise mobile gating without replacing any rendering/resource API.
+            // Exercise mobile gating while keeping node/material/rendering operations native.
             harmony.Patch(AccessTools.Method(typeof(OS), nameof(OS.GetName)), prefix: new HarmonyMethod(typeof(Main), nameof(MobilePlatform)));
             ShaderCompatibilityPatches.Apply(harmony);
             CombatVfxPoolPatches.Apply(harmony);
@@ -25,6 +25,9 @@ public partial class Main : Node
             AddChild(game);
             await Frame();
             await CheckShaderLifecycle(game);
+            await CheckCrystalSphereReveal(game);
+            await CheckEnergyParticles(harmony, game);
+            await CheckRenderWarmup();
             await CheckVfxReuse();
             await CheckExpandedVfxReuse();
             await CheckRuntimeBudgets();
@@ -32,7 +35,7 @@ public partial class Main : Node
             await CheckFontScaling();
             ExtendedMultiplayerRoomPatches.Apply(harmony);
             Program.RunTreasureScenarios();
-            GD.Print("PASS: native Godot shader lifecycle/isolation, VFX reuse, runtime resource budgets/failure recovery and font restoration.");
+            GD.Print("PASS: native Godot shader lifecycle/isolation, render replicas, VFX reuse, runtime resource budgets/failure recovery and font restoration.");
             GetTree().Quit();
         }
         catch (Exception exception)
@@ -42,7 +45,8 @@ public partial class Main : Node
         }
     }
 
-    private static bool MobilePlatform(ref string __result) { __result = "Android"; return false; }
+    private static string _testPlatform = "Android";
+    private static bool MobilePlatform(ref string __result) { __result = _testPlatform; return false; }
     private async Task Frame() => await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
     private static void Require(bool condition, string message)
     {
@@ -115,6 +119,32 @@ public partial class Main : Node
         Material maskedResult = maskedMaterial;
         ShaderCompatibilityPatches.GetMaterialPostfix("res://scenes/cards/card_canvas_group_blur_material.tres", ref maskedResult);
         Require(ReferenceEquals(maskedResult, maskedMaterial), "Ancient-card mask materials must not use the ordinary blur replacement.");
+#if STS2_TARGET_1130
+        foreach (var shaderPath in new[]
+        {
+            "res://shaders/blur/Blur.gdshader",
+            "res://shaders/blur/canvas_group_mask_blur.gdshader",
+        })
+        {
+            var originalBlur = Original(shaderPath);
+            var portrait = new ColorRect { Material = originalBlur };
+            parent.AddChild(portrait);
+            await Frame();
+            Require(ReferenceEquals(portrait.Material, originalBlur),
+                "Deferred shader processing must retain the v113 two-pass blur material.");
+            foreach (var materialPath in new[]
+            {
+                "res://scenes/cards/card_portrait_blur_material.tres",
+                "res://scenes/cards/card_canvas_group_blur_material.tres",
+            })
+            {
+                Material blurResult = originalBlur;
+                ShaderCompatibilityPatches.GetMaterialPostfix(materialPath, ref blurResult);
+                Require(ReferenceEquals(blurResult, originalBlur),
+                    "v113 material-cache interception must retain original portrait and canvas-group blur resources.");
+            }
+        }
+#endif
         AndroidSettingsBridge.Enabled = false;
         ShaderCompatibilityPatches.RefreshSettings();
         var disabled = new ColorRect { Material = shared };

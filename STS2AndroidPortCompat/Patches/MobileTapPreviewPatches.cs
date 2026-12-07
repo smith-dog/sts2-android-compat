@@ -8,6 +8,8 @@ using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Context;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
+using MegaCrit.Sts2.Core.Helpers;
+using MegaCrit.Sts2.Core.Localization;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Nodes.Cards.Holders;
@@ -15,6 +17,7 @@ using MegaCrit.Sts2.Core.Nodes.Combat;
 using MegaCrit.Sts2.Core.Nodes.GodotExtensions;
 using MegaCrit.Sts2.Core.Nodes.Rooms;
 using MegaCrit.Sts2.Core.Nodes.Screens.Overlays;
+using MegaCrit.Sts2.Core.Nodes.Vfx;
 using MegaCrit.Sts2.Core.Runs;
 using STS2Mobile.Android;
 
@@ -29,6 +32,9 @@ public static class MobileTapPreviewPatches
     private static readonly HashSet<int> ConnectedCreatures = new();
     private static readonly HashSet<int> ConnectedHandHolders = new();
     private static readonly MethodInfo StartCardPlayMethod = typeof(NPlayerHand).GetMethod("StartCardPlay", BindingFlags.NonPublic | BindingFlags.Instance, null, new[] { typeof(NHandCardHolder), typeof(bool) }, null);
+    private static readonly Func<UnplayableReason, AbstractModel, LocString> GetPlayerDialogueLine =
+        AccessTools.Method(typeof(CardModel).Assembly.GetType("MegaCrit.Sts2.Core.Entities.Cards.UnplayableReasonExtensions"), "GetPlayerDialogueLine")
+            .CreateDelegate<Func<UnplayableReason, AbstractModel, LocString>>();
 
     public static void Apply(Harmony harmony)
     {
@@ -47,7 +53,7 @@ public static class MobileTapPreviewPatches
     {
         try
         {
-            if (!OS.HasFeature("mobile"))
+            if (!MobileInputPolicyPatches.UseTouchControls || !MobileInputPolicyPatches.IsTouchPointerEvent(inputEvent))
                 return true;
             var hand = NPlayerHand.Instance;
             if (hand == null || !IsCombatInputActive())
@@ -117,7 +123,7 @@ public static class MobileTapPreviewPatches
     {
         try
         {
-            if (holder == null || IsPinned(holder) || !SuppressedHolders.TryGetValue(holder, out _))
+            if (!IsTapPreviewEnabled() || holder == null || IsPinned(holder) || !SuppressedHolders.TryGetValue(holder, out _))
                 return true;
             ClearFocusedHolderIfMatches(__instance, holder);
             RefreshLayout(__instance);
@@ -142,6 +148,8 @@ public static class MobileTapPreviewPatches
 
     public static bool CardHolderRefreshFocusStatePrefix(NCardHolder __instance)
     {
+        if (!IsTapPreviewEnabled())
+            return true;
         if (PinnedHolders.TryGetValue(__instance, out _))
         {
             try
@@ -229,24 +237,76 @@ public static class MobileTapPreviewPatches
 
     public static bool IsPinned(NHandCardHolder holder)
     {
-        return holder != null && PinnedHolders.TryGetValue(holder, out _);
+        return IsTapPreviewEnabled() && holder != null && PinnedHolders.TryGetValue(holder, out _);
     }
 
     public static NCardHolder GetPinnedHolder(NPlayerHand hand)
     {
-        return hand != null && States.TryGetValue(hand, out var state) ? state.PinnedHolder : null;
+        return IsTapPreviewEnabled() && hand != null && States.TryGetValue(hand, out var state) ? state.PinnedHolder : null;
     }
 
     public static void ClearAllPinned()
     {
-        try
+        ResetForInputModeChange();
+    }
+
+    public static void ResetForInputModeChange()
+    {
+        ResetPreview(restorePointerHover: true);
+    }
+
+    public static void ResetForFocusLoss()
+    {
+        ResetPreview(restorePointerHover: false);
+    }
+
+    private static void ResetPreview(bool restorePointerHover)
+    {
+        var holders = new List<NCardHolder>();
+        foreach (var entry in PinnedHolders)
+            holders.Add(entry.Key);
+        foreach (var entry in SuppressedHolders)
+            holders.Add(entry.Key);
+        PinnedHolders.Clear();
+        SuppressedHolders.Clear();
+        foreach (var entry in States)
         {
-            var hand = NPlayerHand.Instance;
-            if (hand != null)
-                ClearPinned(hand);
+            var hand = entry.Key;
+            var state = entry.Value;
+            if (state.PinnedHolder is NHandCardHolder pinned && GodotObject.IsInstanceValid(hand))
+                ClearFocusedHolderIfMatches(hand, pinned);
+            state.PinnedHolder = null;
+            state.PendingPutDownHolder = null;
+            ClearDirectDrag(state);
+            if (GodotObject.IsInstanceValid(hand))
+                RefreshLayout(hand);
         }
-        catch
+        foreach (var holder in holders)
         {
+            if (!GodotObject.IsInstanceValid(holder))
+                continue;
+            try
+            {
+                if (!restorePointerHover)
+                {
+                    // A paused/unfocused window has no trustworthy pointer position.
+                    // Touch emulation leaves the last position over the old card;
+                    // restoring hover here would re-enable its effects after unpinning.
+                    holder.ReleaseFocus();
+                    holder.Hitbox?.ReleaseFocus();
+                    ForceHolderUnfocused(holder);
+                    continue;
+                }
+                var hitbox = holder.Hitbox;
+                var hovered = holder.Visible && hitbox != null && hitbox.IsInsideTree()
+                    && hitbox.GetGlobalRect().HasPoint(holder.GetViewport().GetMousePosition());
+                typeof(NCardHolder).GetField("_isHovered", BindingFlags.NonPublic | BindingFlags.Instance)?.SetValue(holder, hovered);
+                InvokeRefreshFocusState(holder);
+            }
+            catch (Exception exception)
+            {
+                PatchHelper.Log($"Restore hand-card hover after input mode change failed: {exception.Message}");
+            }
         }
     }
 
@@ -265,7 +325,7 @@ public static class MobileTapPreviewPatches
 
     private static bool IsTapPreviewEnabled()
     {
-        return OS.HasFeature("mobile") && AndroidSettingsBridge.GetBool("touch_lift_preview", true);
+        return MobileInputPolicyPatches.UseTouchControls && AndroidSettingsBridge.GetBool("touch_lift_preview", true);
     }
 
     private static bool IsCombatInputActive()
@@ -398,6 +458,8 @@ public static class MobileTapPreviewPatches
     {
         try
         {
+            if (!IsTapPreviewEnabled() || !MobileInputPolicyPatches.IsTouchPointerEvent(inputEvent) || !IsDirectDragRelease(inputEvent))
+                return;
             var hand = NPlayerHand.Instance;
             if (hand == null || !States.TryGetValue(hand, out var state))
                 return;
@@ -583,7 +645,7 @@ public static class MobileTapPreviewPatches
     {
         try
         {
-            if (!IsPress(inputEvent))
+            if (!MobileInputPolicyPatches.UseTouchControls || !MobileInputPolicyPatches.IsTouchPointerEvent(inputEvent) || !IsPress(inputEvent))
                 return;
             var hand = NPlayerHand.Instance;
             if (hand != null && TryStartPinnedCardPlayAtCreature(hand, creature))
@@ -636,7 +698,17 @@ public static class MobileTapPreviewPatches
         try
         {
             if (!model.TryManualPlay(null) && IsSameValidHolder(holder, holder))
-                SetPinned(hand, holder, armDirectDrag: false, log: false);
+            {
+                SuppressHoverUntilExit(holder);
+                // Manual play bypasses NMouseCardPlay's rejection feedback. Reuse
+                // the payload's reason/localization rules without restarting a drag.
+                if (!model.CanPlay(out var reason, out var preventer))
+                {
+                    var dialogue = GetPlayerDialogueLine(reason, preventer);
+                    if (dialogue != null)
+                        NCombatRoom.Instance.CombatVfxContainer.AddChildSafely(NThoughtBubbleVfx.Create(dialogue.GetFormattedText(), model.Owner.Creature, 1.0));
+                }
+            }
         }
         finally
         {

@@ -79,6 +79,8 @@ public static class AndroidSettingsMerge
         "combat_fx_bake_refresh_frames",
         "combat_particle_bake_enabled",
         "combat_particle_bake_refresh_frames",
+        "combat_spine_throttle_enabled",
+        "combat_spine_throttle_frame_ms",
         "preload_combat_background_warmup_enabled",
         "global_scale",
         "ui_font_size",

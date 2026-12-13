@@ -177,6 +177,7 @@ public static class ModEntry
             IdleOverlayCullingPatches.Apply();
             CombatBackgroundMerge.Apply(_harmony);
             CombatFxBake.Apply(_harmony);
+            SpineUpdateThrottle.Apply();
             CombatVfxPoolPatches.Apply(_harmony);
             RuntimeAssetLoadingPatches.Apply(_harmony);
             SpineSkeletonDataSafetyPatches.Apply(_harmony);

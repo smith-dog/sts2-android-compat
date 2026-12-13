@@ -61,6 +61,10 @@ public static class PerfAuditRecorder
     private static readonly float[] FrameRenderCpuMs = new float[Capacity];
     private static readonly float[] FrameGpuMs = new float[Capacity];
     private static readonly float[] FrameJitMs = new float[Capacity];
+    private static readonly float[] FrameWorkMs = new float[Capacity];
+    private static readonly float[] FrameProcessMs = new float[Capacity];
+    private static readonly float[] FrameDrawMs = new float[Capacity];
+    private static readonly float[] FrameWaitMs = new float[Capacity];
     private static readonly int[] FrameJitMethods = new int[Capacity];
     private static readonly int[] FrameAdds = new int[Capacity];
     private static readonly int[] FrameRemoves = new int[Capacity];
@@ -103,6 +107,10 @@ public static class PerfAuditRecorder
     private static int _totalFrames;
 
     private static ulong _lastUsec;
+    private static ulong _processStartUsec;
+    private static ulong _lastPostDrawUsec;
+    private static ulong _preDrawUsec;
+    private static ulong _postDrawUsec;
     private static TimeSpan _lastGcPause;
     private static TimeSpan _lastJitTime;
     private static long _lastJitMethods;
@@ -167,6 +175,11 @@ public static class PerfAuditRecorder
                 return;
             }
             tree.Connect(SceneTree.SignalName.ProcessFrame, Callable.From(OnProcessFrame));
+            // The frame is work (process + draw) plus whatever the loop waits for afterwards. The GPU ruler
+            // only sees the viewport, so the ~6 ms between its 11 ms and a 17.5 ms frame has to be split
+            // before it can be attributed.
+            RenderingServer.Singleton.Connect(RenderingServer.SignalName.FramePreDraw, Callable.From(OnFramePreDraw));
+            RenderingServer.Singleton.Connect(RenderingServer.SignalName.FramePostDraw, Callable.From(OnFramePostDraw));
             tree.Connect(SceneTree.SignalName.NodeAdded, Callable.From<Node>(OnNodeAdded));
             tree.Connect(SceneTree.SignalName.NodeRemoved, Callable.From<Node>(OnNodeRemoved));
             if (AndroidSettingsBridge.GetBool("perf_audit_gpu_time", false))
@@ -192,6 +205,31 @@ public static class PerfAuditRecorder
         }
     }
 
+    private static void OnFramePreDraw()
+    {
+        if (_broken || !_enabled)
+            return;
+        _preDrawUsec = Time.GetTicksUsec();
+        if (_processStartUsec != 0UL && _count < Capacity)
+            FrameProcessMs[_count] = (float)((_preDrawUsec - _processStartUsec) / 1000.0);
+    }
+
+    private static void OnFramePostDraw()
+    {
+        if (_broken || !_enabled)
+            return;
+        _postDrawUsec = Time.GetTicksUsec();
+        if (_processStartUsec != 0UL && _count < Capacity)
+        {
+            FrameWorkMs[_count] = (float)((_postDrawUsec - _processStartUsec) / 1000.0);
+            if (_preDrawUsec != 0UL)
+                FrameDrawMs[_count] = (float)((_postDrawUsec - _preDrawUsec) / 1000.0);
+            if (_lastUsec != 0UL)
+                FrameWaitMs[_count] = (float)((_processStartUsec - _lastPostDrawUsec) / 1000.0);
+        }
+        _lastPostDrawUsec = _postDrawUsec;
+    }
+
     private static void OnNodeAdded(Node node)
     {
         _pendingAdds++;
@@ -215,6 +253,7 @@ public static class PerfAuditRecorder
             ulong now = Time.GetTicksUsec();
             ulong previous = _lastUsec;
             _lastUsec = now;
+            _processStartUsec = now;
             if (previous == 0UL)
                 return;
 
@@ -412,6 +451,12 @@ public static class PerfAuditRecorder
         int renderCpuSamples = 0;
         double gpuSum = 0.0;
         int gpuSamples = 0;
+        double processSum = 0.0, drawSum = 0.0;
+        int processSamples = 0, drawSamples = 0;
+        double workSum = 0.0;
+        double waitSum = 0.0;
+        int workSamples = 0, waitSamples = 0;
+        float workMax = 0f, waitMax = 0f;
         double jitSum = 0.0;
         int jitFrames = 0;
         float jitMax = 0f;
@@ -469,6 +514,30 @@ public static class PerfAuditRecorder
             {
                 gpuSum += FrameGpuMs[i];
                 gpuSamples++;
+            }
+            if (FrameProcessMs[i] > 0f)
+            {
+                processSum += FrameProcessMs[i];
+                processSamples++;
+            }
+            if (FrameDrawMs[i] > 0f)
+            {
+                drawSum += FrameDrawMs[i];
+                drawSamples++;
+            }
+            if (FrameWorkMs[i] > 0f)
+            {
+                workSum += FrameWorkMs[i];
+                workSamples++;
+                if (FrameWorkMs[i] > workMax)
+                    workMax = FrameWorkMs[i];
+            }
+            if (FrameWaitMs[i] > 0f)
+            {
+                waitSum += FrameWaitMs[i];
+                waitSamples++;
+                if (FrameWaitMs[i] > waitMax)
+                    waitMax = FrameWaitMs[i];
             }
             if (FrameJitMs[i] >= 0f)
             {
@@ -579,6 +648,12 @@ public static class PerfAuditRecorder
         Field(sb, "gpu_avg_ms", F(gpuSamples > 0 ? gpuSum / gpuSamples : -1.0));
         Field(sb, "gc_pause_total_ms", F(gcSum));
         Field(sb, "jit_total_ms", F(jitSum));
+        Field(sb, "process_avg_ms", F(processSamples > 0 ? processSum / processSamples : -1.0));
+        Field(sb, "draw_avg_ms", F(drawSamples > 0 ? drawSum / drawSamples : -1.0));
+        Field(sb, "work_avg_ms", F(workSamples > 0 ? workSum / workSamples : -1.0));
+        Field(sb, "work_max_ms", F(workMax));
+        Field(sb, "wait_avg_ms", F(waitSamples > 0 ? waitSum / waitSamples : -1.0));
+        Field(sb, "wait_max_ms", F(waitMax));
         Field(sb, "jit_frames", I(jitFrames));
         Field(sb, "jit_frames_max_ms", F(jitMax));
         Field(sb, "jit_methods_total", I(jitMethodsTotal));
@@ -629,6 +704,8 @@ public static class PerfAuditRecorder
                         $"render_cpu={(renderCpuSamples > 0 ? renderCpuSum / renderCpuSamples : -1):F2}ms gpu={(gpuSamples > 0 ? gpuSum / gpuSamples : -1):F2}ms " +
                         $"gc_frames={gcFrames}(avg {gcFrameSum / Math.Max(1, gcFrames):F1}ms max {gcFrameMax:F1}ms) gc2_frames={gc2Frames} " +
                         $"nodes=+{addsTotal}/-{removesTotal} (max +{addsMax}/-{removesMax}) heavy_frames={heavyFrames} avg={heavySum / Math.Max(1, heavyFrames):F1}ms max={heavyMax:F1}ms " +
+                        $"proc={(processSamples > 0 ? processSum / processSamples : -1):F2}ms draw={(drawSamples > 0 ? drawSum / drawSamples : -1):F2}ms " +
+                        $"work={(workSamples > 0 ? workSum / workSamples : -1):F2}ms(max {workMax:F1}) wait={(waitSamples > 0 ? waitSum / waitSamples : -1):F2}ms(max {waitMax:F1}) " +
                         $"jit={jitSum:F1}ms(frames {jitFrames} max {jitMax:F1} methods {jitMethodsTotal}) " +
                         $"markers={_markerCount} spikes={_spikeCount} report={path}");
 
@@ -637,6 +714,10 @@ public static class PerfAuditRecorder
         _spikeCount = 0;
         _markerCount = 0;
         NodeTypeAdds.Clear();
+        Array.Clear(FrameWorkMs, 0, _count);
+        Array.Clear(FrameProcessMs, 0, _count);
+        Array.Clear(FrameDrawMs, 0, _count);
+        Array.Clear(FrameWaitMs, 0, _count);
         Array.Clear(KindCalls, 0, KindCalls.Length);
         Array.Clear(KindMs, 0, KindMs.Length);
         Array.Clear(KindMaxMs, 0, KindMaxMs.Length);

@@ -2,9 +2,6 @@
 
 [ext_resource type="Script" uid="uid://cjifa1oa5wtn4" path="res://addons/debug_menu/debug_menu.gd" id="1_p440y"]
 
-[sub_resource type="StyleBoxFlat" id="StyleBoxFlat_ki0n8"]
-bg_color = Color(0.05, 0.05, 0.05, 1)
-
 [node name="CanvasLayer" type="CanvasLayer" node_paths=PackedStringArray("fps", "frame_time", "frame_number", "frame_history_total_avg", "frame_history_total_min", "frame_history_total_max", "frame_history_total_last", "frame_history_cpu_avg", "frame_history_cpu_min", "frame_history_cpu_max", "frame_history_cpu_last", "frame_history_gpu_avg", "frame_history_gpu_min", "frame_history_gpu_max", "frame_history_gpu_last", "fps_graph", "total_graph", "cpu_graph", "gpu_graph", "information", "settings")]
 process_mode = 3
 layer = 128
@@ -300,7 +297,6 @@ custom_minimum_size = Vector2(150, 25)
 layout_mode = 2
 size_flags_vertical = 0
 mouse_filter = 2
-theme_override_styles/panel = SubResource("StyleBoxFlat_ki0n8")
 
 [node name="TotalGraph" type="HBoxContainer" parent="DebugMenu/VBoxContainer"]
 layout_mode = 2
@@ -322,7 +318,6 @@ custom_minimum_size = Vector2(150, 25)
 layout_mode = 2
 size_flags_vertical = 0
 mouse_filter = 2
-theme_override_styles/panel = SubResource("StyleBoxFlat_ki0n8")
 
 [node name="CPUGraph" type="HBoxContainer" parent="DebugMenu/VBoxContainer"]
 layout_mode = 2
@@ -344,7 +339,6 @@ custom_minimum_size = Vector2(150, 25)
 layout_mode = 2
 size_flags_vertical = 0
 mouse_filter = 2
-theme_override_styles/panel = SubResource("StyleBoxFlat_ki0n8")
 
 [node name="GPUGraph" type="HBoxContainer" parent="DebugMenu/VBoxContainer"]
 layout_mode = 2
@@ -366,7 +360,6 @@ custom_minimum_size = Vector2(150, 25)
 layout_mode = 2
 size_flags_vertical = 0
 mouse_filter = 2
-theme_override_styles/panel = SubResource("StyleBoxFlat_ki0n8")
 
 [node name="Information" type="Label" parent="DebugMenu/VBoxContainer"]
 modulate = Color(1, 1, 1, 0.752941)

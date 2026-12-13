@@ -77,6 +77,8 @@ public static class AndroidSettingsMerge
         "preload_combat_jit_warmup_enabled",
         "preload_combat_jit_warmup_budget_ms",
         "combat_fx_bake_refresh_frames",
+        "combat_particle_bake_enabled",
+        "combat_particle_bake_refresh_frames",
         "preload_combat_background_warmup_enabled",
         "global_scale",
         "ui_font_size",

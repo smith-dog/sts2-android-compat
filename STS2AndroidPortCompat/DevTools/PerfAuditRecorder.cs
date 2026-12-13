@@ -323,6 +323,9 @@ public static class PerfAuditRecorder
             _lastGc0 = gc0;
             _lastGc2 = gc2;
             _totalFrames++;
+            // Which OS thread actually burns CPU per frame: the GPU ruler cannot tell real GPU work from a
+            // GPU waiting for submissions, and the frame is ~6 ms longer than the GPU time it reports.
+            ThreadCpuProbe.Sample(_totalFrames, ms);
 
             if (ms > _spikeMs && _spikeCount < SpikeCapacity)
             {

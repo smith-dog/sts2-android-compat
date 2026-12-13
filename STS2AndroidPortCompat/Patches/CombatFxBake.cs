@@ -36,10 +36,16 @@ public static class CombatFxBake
     private const string ViewportName = "AndroidFxBakeViewport";
     private const string QuadName = "AndroidFxBakeQuad";
 
+    private const string ParticleKey = "combat_particle_bake_enabled";
+    private const string ParticleRefreshKey = "combat_particle_bake_refresh_frames";
+
     private static bool _running;
     private static SubViewport _viewport;
     private static int _refreshFrames;
     private static int _frame;
+    private static SubViewport _particleViewport;
+    private static int _particleRefreshFrames;
+    private static int _particleFrame;
 
     public static void Apply(Harmony harmony)
     {
@@ -151,6 +157,7 @@ public static class CombatFxBake
 
             _viewport = viewport;
             PatchHelper.Log($"[FxBake] baked {copied} reflection sprites into one quad refreshed every {_refreshFrames} frames.");
+            BakeParticles(tree, background, reflections[0].GetParent() ?? background, visible);
             tree.Connect(SceneTree.SignalName.ProcessFrame, Callable.From(OnFrame));
         }
         catch (Exception exception)
@@ -163,20 +170,124 @@ public static class CombatFxBake
         }
     }
 
+    // The particle group (fog, lights, stars) is the next largest fill in the background after the
+    // reflections. Over-compositing is associative, so rendering them into a transparent layer and drawing
+    // that layer over the background gives the same pixels; the copies keep simulating, the originals are
+    // hidden, and the layer is refreshed every particleRefreshFrames frames.
+    private static void BakeParticles(SceneTree tree, Node background, Node anchor, Rect2 visible)
+    {
+        if (!AndroidSettingsBridge.GetBool(ParticleKey, false))
+            return;
+        List<Node> particles = new List<Node>();
+        foreach (Node node in AllDescendants(background))
+        {
+            if ((node is CpuParticles2D || node is GpuParticles2D) && node is CanvasItem item && item.IsVisibleInTree())
+                particles.Add(node);
+        }
+        if (particles.Count < 2)
+            return;
+
+        int refresh = Math.Max(1, AndroidSettingsBridge.GetInt(ParticleRefreshKey, 2));
+        var viewport = new SubViewport
+        {
+            Name = "AndroidParticleBakeViewport",
+            Size = new Vector2I((int)visible.Size.X, (int)visible.Size.Y),
+            TransparentBg = true,
+            RenderTargetUpdateMode = SubViewport.UpdateMode.Once,
+            Disable3D = true,
+        };
+        background.AddChild(viewport);
+        var holder = new Control
+        {
+            Name = "ParticleBakeHolder",
+            LayoutMode = 1,
+            AnchorRight = 1f,
+            AnchorBottom = 1f,
+            MouseFilter = Control.MouseFilterEnum.Ignore,
+        };
+        viewport.AddChild(holder);
+
+        int copied = 0;
+        foreach (Node node in particles)
+        {
+            if (!GodotObject.IsInstanceValid(node) || node is not CanvasItem source)
+                continue;
+            try
+            {
+                Node duplicate = node.Duplicate();
+                if (duplicate is not Node2D copy)
+                    continue;
+                Transform2D global = source.GetGlobalTransformWithCanvas();
+                holder.AddChild(copy);
+                copy.GlobalTransform = global;
+                source.Visible = false;
+                copied++;
+            }
+            catch
+            {
+                // A particle that cannot be duplicated simply keeps drawing on its own.
+            }
+        }
+        if (copied == 0)
+            return;
+
+        var quad = new TextureRect
+        {
+            Name = "AndroidParticleBakeQuad",
+            Texture = viewport.GetTexture(),
+            ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize,
+            StretchMode = TextureRect.StretchModeEnum.Scale,
+            MouseFilter = Control.MouseFilterEnum.Ignore,
+        };
+        if (anchor is not CanvasItem anchorItem)
+            anchor = background;
+        Transform2D anchorGlobal = ((CanvasItem)anchor).GetGlobalTransformWithCanvas();
+        Vector2 basisX = anchorGlobal.X;
+        Vector2 basisY = anchorGlobal.Y;
+        if (Mathf.Abs(Mathf.Atan2(basisY.X, basisX.X)) > 0.01f)
+        {
+            PatchHelper.Log("[FxBake] particle anchor is rotated, particle bake skipped.");
+            return;
+        }
+        Vector2 anchorScale = new Vector2(basisX.Length(), basisY.Length());
+        quad.Position = anchorGlobal.AffineInverse() * Vector2.Zero;
+        quad.Size = new Vector2(visible.Size.X / Mathf.Abs(anchorScale.X), visible.Size.Y / Mathf.Abs(anchorScale.Y));
+        anchor.AddChild(quad);
+        anchor.MoveChild(quad, 0);
+
+        _particleViewport = viewport;
+        _particleRefreshFrames = refresh;
+        PatchHelper.Log($"[FxBake] baked {copied} particle systems into one quad refreshed every {refresh} frames.");
+    }
+
     private static void OnFrame()
     {
         if (_viewport == null || !GodotObject.IsInstanceValid(_viewport))
             return;
         _frame++;
-        if (_frame % _refreshFrames != 0)
+        if (_frame % _refreshFrames == 0)
+        {
+            try
+            {
+                _viewport.RenderTargetUpdateMode = SubViewport.UpdateMode.Once;
+            }
+            catch
+            {
+                // A viewport freed with its room needs no refresh.
+            }
+        }
+        if (_particleViewport == null || !GodotObject.IsInstanceValid(_particleViewport))
+            return;
+        _particleFrame++;
+        if (_particleFrame % _particleRefreshFrames != 0)
             return;
         try
         {
-            _viewport.RenderTargetUpdateMode = SubViewport.UpdateMode.Once;
+            _particleViewport.RenderTargetUpdateMode = SubViewport.UpdateMode.Once;
         }
         catch
         {
-            // A viewport freed with its room needs no refresh.
+            // Same as above.
         }
     }
 

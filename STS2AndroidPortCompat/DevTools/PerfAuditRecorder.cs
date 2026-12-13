@@ -38,14 +38,15 @@ public static class PerfAuditRecorder
     public const int KindSwapAdd = 13;
     public const int KindSwapRemove = 14;
     public const int KindSwapFree = 15;
-    public const int KindCount = 16;
+    public const int KindResourceLoad = 16;
+    public const int KindCount = 17;
 
     private static readonly string[] KindNames =
     {
         "scene_swap", "combat_room_create", "combat_room_ready", "sync_asset_load",
         "unload_assets", "unload_missed", "session_process", "scene_helper_load",
         "session_start", "session_end", "add_creature", "encounter_scene", "gc_collect",
-        "swap_add", "swap_remove", "swap_free",
+        "swap_add", "swap_remove", "swap_free", "resource_load",
     };
 
     private const int Capacity = 16384;

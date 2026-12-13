@@ -1,4 +1,6 @@
 using System;
+using System.Linq;
+using System.Reflection;
 using System.Threading.Tasks;
 using Godot;
 using HarmonyLib;
@@ -61,6 +63,24 @@ public static class PerfAuditPatches
         PatchHelper.Patch(harmony, typeof(GodotTreeExtensions), "QueueFreeSafely",
             prefix: PatchHelper.Method(typeof(PerfAuditPatches), nameof(SwapPrefix)),
             postfix: PatchHelper.Method(typeof(PerfAuditPatches), nameof(SwapFreePostfix)));
+        // Every synchronous ResourceLoader.Load the game performs, wherever it happens: the spikes that no
+        // other seam explains are the ones this one is meant to catch. The managed wrapper is patched, so a
+        // runtime that exposes it as an internal call simply logs a skip.
+        foreach (MethodInfo load in typeof(ResourceLoader).GetMethods(BindingFlags.Public | BindingFlags.Static)
+                     .Where(m => m.Name == "Load" && m.ReturnType == typeof(Resource)))
+        {
+            try
+            {
+                harmony.Patch(load,
+                    prefix: new HarmonyMethod(PatchHelper.Method(typeof(PerfAuditPatches), nameof(Prefix))),
+                    postfix: new HarmonyMethod(PatchHelper.Method(typeof(PerfAuditPatches), nameof(PostfixResourceLoad))));
+                PatchHelper.Log($"Patched ResourceLoader.{load.Name}({load.GetParameters().Length} args)");
+            }
+            catch (Exception exception)
+            {
+                PatchHelper.Log($"SKIPPED ResourceLoader.Load: {exception.GetType().Name}");
+            }
+        }
 
         PatchHelper.Patch(harmony, typeof(NSceneContainer), "SetCurrentScene",
             prefix: PatchHelper.Method(typeof(PerfAuditPatches), nameof(SceneSwapPrefix)),
@@ -117,6 +137,12 @@ public static class PerfAuditPatches
     }
 
     private static void SwapAddPostfix() => RecordSwap(PerfAuditRecorder.KindSwapAdd);
+
+    private static void PostfixResourceLoad()
+    {
+        double ms = Pop();
+        PerfAuditRecorder.Record(PerfAuditRecorder.KindResourceLoad, ms);
+    }
 
     private static void SwapRemovePostfix() => RecordSwap(PerfAuditRecorder.KindSwapRemove);
 

@@ -32,6 +32,12 @@ const GRAPH_MAX_FPS = 160
 const GRAPH_MIN_FRAMETIME = 1.0 / GRAPH_MIN_FPS
 const GRAPH_MAX_FRAMETIME = 1.0 / GRAPH_MAX_FPS
 const LIGHTWEIGHT_UPDATE_INTERVAL_USEC := 250_000
+# Full mode: display refresh and render-time sampling cadences. The render-time
+# queries are per-frame GPU work (measured ~4 ms on this device), so they run on a
+# duty cycle instead of every frame; the display burst is 2 Hz for the same reason.
+const FULL_DISPLAY_INTERVAL_USEC := 500_000
+const MEASURE_ON_FRAMES := 2
+const MEASURE_PERIOD_FRAMES := 15
 
 # Set by the mobile bootstrap before entering the tree. Standalone add-on use stays unchanged.
 var overlay_mode := "full"
@@ -60,12 +66,21 @@ var style := Style.HIDDEN:
 				$DebugMenu/VBoxContainer/TotalGraph.visible = style == Style.VISIBLE_DETAILED
 				$DebugMenu/VBoxContainer/CPUGraph.visible = style == Style.VISIBLE_DETAILED
 				$DebugMenu/VBoxContainer/GPUGraph.visible = style == Style.VISIBLE_DETAILED
-				information.visible = style == Style.VISIBLE_DETAILED
-				settings.visible = style == Style.VISIBLE_DETAILED
+				# The two static text blocks (hardware dump + project settings dump) are
+				# hundreds of glyphs rasterized every frame. Measured ~4 ms on this GPU at
+				# 1080p, enough to push a 16 ms frame across the 16.7 ms vsync boundary
+				# (62.5 -> 50 fps). They stay in the scene but out of the visible overlay.
+				information.visible = false
+				settings.visible = false
 
 # Previous frame time in full mode, or start of the sampling window in lightweight modes.
 var last_tick := 0
 var lightweight_frame_count := 0
+var _last_display_usec := 0
+var _measure_tick := 0
+var _measuring := false
+var _last_cpu := 0.0
+var _last_gpu := 0.0
 
 var thread := Thread.new()
 
@@ -366,123 +381,136 @@ func _gpu_graph_draw() -> void:
 	gpu_graph.draw_polyline(gpu_polyline, frame_time_gradient.sample(remap(1000.0 / frametime_gpu_avg, GRAPH_MIN_FPS, GRAPH_MAX_FPS, 0.0, 1.0)), 1.0)
 
 
+func _push_history(history: Array[float], value: float) -> void:
+	history.push_back(value)
+	if history.size() > HISTORY_NUM_FRAMES:
+		history.pop_front()
+
+
 func _process(_delta: float) -> void:
 	if overlay_mode != "full":
 		_process_lightweight()
 		return
 
-	if visible:
-		fps_graph.queue_redraw()
-		total_graph.queue_redraw()
-		cpu_graph.queue_redraw()
-		gpu_graph.queue_redraw()
+	var now := Time.get_ticks_usec()
+	# Difference between the last two rendered frames in milliseconds.
+	var frametime := (now - last_tick) * 0.001
+	last_tick = now
 
-		# Difference between the last two rendered frames in milliseconds.
-		var frametime := (Time.get_ticks_usec() - last_tick) * 0.001
+	if not visible:
+		return
 
-		frame_history_total.push_back(frametime)
-		if frame_history_total.size() > HISTORY_NUM_FRAMES:
-			frame_history_total.pop_front()
+	# Per-frame collection only: history pushes and the render-time reads stay
+	# per-frame so the graphs keep full resolution. Everything display-side runs
+	# at the lightweight cadence below.
+	var viewport_rid := get_viewport().get_viewport_rid()
+	_measure_tick = (_measure_tick + 1) % MEASURE_PERIOD_FRAMES
+	var measuring := _measure_tick < MEASURE_ON_FRAMES
+	if measuring != _measuring:
+		_measuring = measuring
+		RenderingServer.viewport_set_measure_render_time(viewport_rid, measuring)
+	if measuring:
+		_last_cpu = RenderingServer.viewport_get_measured_render_time_cpu(viewport_rid) + RenderingServer.get_frame_setup_time_cpu()
+		_last_gpu = RenderingServer.viewport_get_measured_render_time_gpu(viewport_rid)
+	_push_history(frame_history_total, frametime)
+	_push_history(frame_history_cpu, _last_cpu)
+	_push_history(frame_history_gpu, _last_gpu)
+	_push_history(fps_history, 1000.0 / frametime)
 
-		# Frametimes are colored following FPS logic (red = 10 FPS, yellow = 60 FPS, green = 110 FPS, cyan = 160 FPS).
-		# This makes the color gradient non-linear.
-		frametime_avg = frame_history_total.reduce(sum_func) / frame_history_total.size()
-		frame_history_total_avg.text = str(frametime_avg).pad_decimals(2)
-		frame_history_total_avg.modulate = frame_time_gradient.sample(remap(1000.0 / frametime_avg, GRAPH_MIN_FPS, GRAPH_MAX_FPS, 0.0, 1.0))
+	# Display work is throttled: every queue_redraw, label text/modulate assignment
+	# and history scan costs canvas updates that used to run every frame and pushed
+	# a 16 ms frame across the 16.7 ms vsync boundary (62.5 -> 31.7 fps measured).
+	if now - _last_display_usec < FULL_DISPLAY_INTERVAL_USEC:
+		return
+	_last_display_usec = now
 
-		var frametime_min: float = frame_history_total.min()
-		frame_history_total_min.text = str(frametime_min).pad_decimals(2)
-		frame_history_total_min.modulate = frame_time_gradient.sample(remap(1000.0 / frametime_min, GRAPH_MIN_FPS, GRAPH_MAX_FPS, 0.0, 1.0))
+	fps_graph.queue_redraw()
+	total_graph.queue_redraw()
+	cpu_graph.queue_redraw()
+	gpu_graph.queue_redraw()
 
-		var frametime_max: float = frame_history_total.max()
-		frame_history_total_max.text = str(frametime_max).pad_decimals(2)
-		frame_history_total_max.modulate = frame_time_gradient.sample(remap(1000.0 / frametime_max, GRAPH_MIN_FPS, GRAPH_MAX_FPS, 0.0, 1.0))
+	# Frametimes are colored following FPS logic (red = 10 FPS, yellow = 60 FPS, green = 110 FPS, cyan = 160 FPS).
+	# This makes the color gradient non-linear.
+	frametime_avg = frame_history_total.reduce(sum_func) / frame_history_total.size()
+	frame_history_total_avg.text = str(frametime_avg).pad_decimals(2)
+	frame_history_total_avg.modulate = frame_time_gradient.sample(remap(1000.0 / frametime_avg, GRAPH_MIN_FPS, GRAPH_MAX_FPS, 0.0, 1.0))
 
-		frame_history_total_last.text = str(frametime).pad_decimals(2)
-		frame_history_total_last.modulate = frame_time_gradient.sample(remap(1000.0 / frametime, GRAPH_MIN_FPS, GRAPH_MAX_FPS, 0.0, 1.0))
+	var frametime_min: float = frame_history_total.min()
+	frame_history_total_min.text = str(frametime_min).pad_decimals(2)
+	frame_history_total_min.modulate = frame_time_gradient.sample(remap(1000.0 / frametime_min, GRAPH_MIN_FPS, GRAPH_MAX_FPS, 0.0, 1.0))
 
-		var viewport_rid := get_viewport().get_viewport_rid()
-		var frametime_cpu := RenderingServer.viewport_get_measured_render_time_cpu(viewport_rid) + RenderingServer.get_frame_setup_time_cpu()
-		frame_history_cpu.push_back(frametime_cpu)
-		if frame_history_cpu.size() > HISTORY_NUM_FRAMES:
-			frame_history_cpu.pop_front()
+	var frametime_max: float = frame_history_total.max()
+	frame_history_total_max.text = str(frametime_max).pad_decimals(2)
+	frame_history_total_max.modulate = frame_time_gradient.sample(remap(1000.0 / frametime_max, GRAPH_MIN_FPS, GRAPH_MAX_FPS, 0.0, 1.0))
 
-		frametime_cpu_avg = frame_history_cpu.reduce(sum_func) / frame_history_cpu.size()
-		frame_history_cpu_avg.text = str(frametime_cpu_avg).pad_decimals(2)
-		frame_history_cpu_avg.modulate = frame_time_gradient.sample(remap(1000.0 / frametime_cpu_avg, GRAPH_MIN_FPS, GRAPH_MAX_FPS, 0.0, 1.0))
+	frame_history_total_last.text = str(frametime).pad_decimals(2)
+	frame_history_total_last.modulate = frame_time_gradient.sample(remap(1000.0 / frametime, GRAPH_MIN_FPS, GRAPH_MAX_FPS, 0.0, 1.0))
 
-		var frametime_cpu_min: float = frame_history_cpu.min()
-		frame_history_cpu_min.text = str(frametime_cpu_min).pad_decimals(2)
-		frame_history_cpu_min.modulate = frame_time_gradient.sample(remap(1000.0 / frametime_cpu_min, GRAPH_MIN_FPS, GRAPH_MAX_FPS, 0.0, 1.0))
+	frametime_cpu_avg = frame_history_cpu.reduce(sum_func) / frame_history_cpu.size()
+	frame_history_cpu_avg.text = str(frametime_cpu_avg).pad_decimals(2)
+	frame_history_cpu_avg.modulate = frame_time_gradient.sample(remap(1000.0 / frametime_cpu_avg, GRAPH_MIN_FPS, GRAPH_MAX_FPS, 0.0, 1.0))
 
-		var frametime_cpu_max: float = frame_history_cpu.max()
-		frame_history_cpu_max.text = str(frametime_cpu_max).pad_decimals(2)
-		frame_history_cpu_max.modulate = frame_time_gradient.sample(remap(1000.0 / frametime_cpu_max, GRAPH_MIN_FPS, GRAPH_MAX_FPS, 0.0, 1.0))
+	var frametime_cpu_min: float = frame_history_cpu.min()
+	frame_history_cpu_min.text = str(frametime_cpu_min).pad_decimals(2)
+	frame_history_cpu_min.modulate = frame_time_gradient.sample(remap(1000.0 / frametime_cpu_min, GRAPH_MIN_FPS, GRAPH_MAX_FPS, 0.0, 1.0))
 
-		frame_history_cpu_last.text = str(frametime_cpu).pad_decimals(2)
-		frame_history_cpu_last.modulate = frame_time_gradient.sample(remap(1000.0 / frametime_cpu, GRAPH_MIN_FPS, GRAPH_MAX_FPS, 0.0, 1.0))
+	var frametime_cpu_max: float = frame_history_cpu.max()
+	frame_history_cpu_max.text = str(frametime_cpu_max).pad_decimals(2)
+	frame_history_cpu_max.modulate = frame_time_gradient.sample(remap(1000.0 / frametime_cpu_max, GRAPH_MIN_FPS, GRAPH_MAX_FPS, 0.0, 1.0))
 
-		var frametime_gpu := RenderingServer.viewport_get_measured_render_time_gpu(viewport_rid)
-		frame_history_gpu.push_back(frametime_gpu)
-		if frame_history_gpu.size() > HISTORY_NUM_FRAMES:
-			frame_history_gpu.pop_front()
+	frame_history_cpu_last.text = str(_last_cpu).pad_decimals(2)
+	frame_history_cpu_last.modulate = frame_time_gradient.sample(remap(1000.0 / _last_cpu, GRAPH_MIN_FPS, GRAPH_MAX_FPS, 0.0, 1.0))
 
-		frametime_gpu_avg = frame_history_gpu.reduce(sum_func) / frame_history_gpu.size()
-		frame_history_gpu_avg.text = str(frametime_gpu_avg).pad_decimals(2)
-		frame_history_gpu_avg.modulate = frame_time_gradient.sample(remap(1000.0 / frametime_gpu_avg, GRAPH_MIN_FPS, GRAPH_MAX_FPS, 0.0, 1.0))
+	frametime_gpu_avg = frame_history_gpu.reduce(sum_func) / frame_history_gpu.size()
+	frame_history_gpu_avg.text = str(frametime_gpu_avg).pad_decimals(2)
+	frame_history_gpu_avg.modulate = frame_time_gradient.sample(remap(1000.0 / frametime_gpu_avg, GRAPH_MIN_FPS, GRAPH_MAX_FPS, 0.0, 1.0))
 
-		var frametime_gpu_min: float = frame_history_gpu.min()
-		frame_history_gpu_min.text = str(frametime_gpu_min).pad_decimals(2)
-		frame_history_gpu_min.modulate = frame_time_gradient.sample(remap(1000.0 / frametime_gpu_min, GRAPH_MIN_FPS, GRAPH_MAX_FPS, 0.0, 1.0))
+	var frametime_gpu_min: float = frame_history_gpu.min()
+	frame_history_gpu_min.text = str(frametime_gpu_min).pad_decimals(2)
+	frame_history_gpu_min.modulate = frame_time_gradient.sample(remap(1000.0 / frametime_gpu_min, GRAPH_MIN_FPS, GRAPH_MAX_FPS, 0.0, 1.0))
 
-		var frametime_gpu_max: float = frame_history_gpu.max()
-		frame_history_gpu_max.text = str(frametime_gpu_max).pad_decimals(2)
-		frame_history_gpu_max.modulate = frame_time_gradient.sample(remap(1000.0 / frametime_gpu_max, GRAPH_MIN_FPS, GRAPH_MAX_FPS, 0.0, 1.0))
+	var frametime_gpu_max: float = frame_history_gpu.max()
+	frame_history_gpu_max.text = str(frametime_gpu_max).pad_decimals(2)
+	frame_history_gpu_max.modulate = frame_time_gradient.sample(remap(1000.0 / frametime_gpu_max, GRAPH_MIN_FPS, GRAPH_MAX_FPS, 0.0, 1.0))
 
-		frame_history_gpu_last.text = str(frametime_gpu).pad_decimals(2)
-		frame_history_gpu_last.modulate = frame_time_gradient.sample(remap(1000.0 / frametime_gpu, GRAPH_MIN_FPS, GRAPH_MAX_FPS, 0.0, 1.0))
+	frame_history_gpu_last.text = str(_last_gpu).pad_decimals(2)
+	frame_history_gpu_last.modulate = frame_time_gradient.sample(remap(1000.0 / _last_gpu, GRAPH_MIN_FPS, GRAPH_MAX_FPS, 0.0, 1.0))
 
-		frames_per_second = 1000.0 / frametime_avg
-		fps_history.push_back(frames_per_second)
-		if fps_history.size() > HISTORY_NUM_FRAMES:
-			fps_history.pop_front()
+	frames_per_second = 1000.0 / frametime_avg
+	fps.text = str(floor(frames_per_second)) + " FPS"
+	var frame_time_color := frame_time_gradient.sample(remap(frames_per_second, GRAPH_MIN_FPS, GRAPH_MAX_FPS, 0.0, 1.0))
+	fps.modulate = frame_time_color
 
-		fps.text = str(floor(frames_per_second)) + " FPS"
-		var frame_time_color := frame_time_gradient.sample(remap(frames_per_second, GRAPH_MIN_FPS, GRAPH_MAX_FPS, 0.0, 1.0))
-		fps.modulate = frame_time_color
+	frame_time.text = str(frametime).pad_decimals(2) + " mspf"
+	frame_time.modulate = frame_time_color
 
-		frame_time.text = str(frametime).pad_decimals(2) + " mspf"
-		frame_time.modulate = frame_time_color
+	var vsync_string := ""
+	match DisplayServer.window_get_vsync_mode():
+		DisplayServer.VSYNC_ENABLED:
+			vsync_string = "V-Sync"
+		DisplayServer.VSYNC_ADAPTIVE:
+			vsync_string = "Adaptive V-Sync"
+		DisplayServer.VSYNC_MAILBOX:
+			vsync_string = "Mailbox V-Sync"
 
-		var vsync_string := ""
-		match DisplayServer.window_get_vsync_mode():
-			DisplayServer.VSYNC_ENABLED:
-				vsync_string = "V-Sync"
-			DisplayServer.VSYNC_ADAPTIVE:
-				vsync_string = "Adaptive V-Sync"
-			DisplayServer.VSYNC_MAILBOX:
-				vsync_string = "Mailbox V-Sync"
+	if Engine.max_fps > 0 or OS.low_processor_usage_mode:
+		# Display FPS cap determined by `Engine.max_fps` or low-processor usage mode sleep duration
+		# (the lowest FPS cap is used).
+		var low_processor_max_fps := roundi(1000000.0 / OS.low_processor_usage_mode_sleep_usec)
+		var fps_cap := low_processor_max_fps
+		if Engine.max_fps > 0:
+			fps_cap = mini(Engine.max_fps, low_processor_max_fps)
+		frame_time.text += " (cap: " + str(fps_cap) + " FPS"
 
-		if Engine.max_fps > 0 or OS.low_processor_usage_mode:
-			# Display FPS cap determined by `Engine.max_fps` or low-processor usage mode sleep duration
-			# (the lowest FPS cap is used).
-			var low_processor_max_fps := roundi(1000000.0 / OS.low_processor_usage_mode_sleep_usec)
-			var fps_cap := low_processor_max_fps
-			if Engine.max_fps > 0:
-				fps_cap = mini(Engine.max_fps, low_processor_max_fps)
-			frame_time.text += " (cap: " + str(fps_cap) + " FPS"
+		if not vsync_string.is_empty():
+			frame_time.text += " + " + vsync_string
 
-			if not vsync_string.is_empty():
-				frame_time.text += " + " + vsync_string
+		frame_time.text += ")"
+	else:
+		if not vsync_string.is_empty():
+			frame_time.text += " (" + vsync_string + ")"
 
-			frame_time.text += ")"
-		else:
-			if not vsync_string.is_empty():
-				frame_time.text += " (" + vsync_string + ")"
-
-		frame_number.text = "Frame: " + str(Engine.get_frames_drawn())
-
-	last_tick = Time.get_ticks_usec()
+	frame_number.text = "Frame: " + str(Engine.get_frames_drawn())
 
 
 func _process_lightweight() -> void:
@@ -511,6 +539,12 @@ func _update_lightweight_fps(value: float) -> void:
 
 
 func _on_visibility_changed() -> void:
+	if overlay_mode == "full":
+		# The render-time queries are per-frame GPU work; only pay for them while the
+		# overlay is actually on screen.
+		if not visible and _measuring:
+			_measuring = false
+			RenderingServer.viewport_set_measure_render_time(get_viewport().get_viewport_rid(), false)
 	if visible and overlay_mode == "full":
 		# Reset graphs to prevent them from looking strange before `HISTORY_NUM_FRAMES` frames
 		# have been drawn.

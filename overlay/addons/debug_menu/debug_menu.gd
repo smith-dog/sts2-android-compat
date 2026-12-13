@@ -70,13 +70,24 @@ var style := Style.HIDDEN:
 				# hundreds of glyphs rasterized every frame. Measured ~4 ms on this GPU at
 				# 1080p, enough to push a 16 ms frame across the 16.7 ms vsync boundary
 				# (62.5 -> 50 fps). They stay in the scene but out of the visible overlay.
-				information.visible = false
-				settings.visible = false
+				# The hardware dump is a handful of lines and stays as plain text. The project
+				# settings dump is ~900 glyphs; it is rendered once into a SubViewport and shown
+				# through a single TextureRect (see _bake_settings_text), so the per-frame cost
+				# is one textured quad instead of a few milliseconds of glyph raster.
+				information.visible = style == Style.VISIBLE_DETAILED
+				if _settings_rect != null:
+					_settings_rect.visible = style == Style.VISIBLE_DETAILED
+					settings.visible = true
+				else:
+					settings.visible = style == Style.VISIBLE_DETAILED
 
 # Previous frame time in full mode, or start of the sampling window in lightweight modes.
 var last_tick := 0
 var lightweight_frame_count := 0
 var _last_display_usec := 0
+var _baked_settings := false
+var _settings_viewport: SubViewport = null
+var _settings_rect: TextureRect = null
 var _measure_tick := 0
 var _measuring := false
 var _last_cpu := 0.0
@@ -183,6 +194,7 @@ func _exit_tree() -> void:
 ## using `DebugMenu.update_settings_label()`.
 func update_settings_label() -> void:
 	settings.text = ""
+	_baked_settings = false
 	if ProjectSettings.has_setting("application/config/version"):
 		settings.text += "Project Version: %s\n" % ProjectSettings.get_setting("application/config/version")
 
@@ -417,6 +429,10 @@ func _process(_delta: float) -> void:
 	_push_history(frame_history_gpu, _last_gpu)
 	_push_history(fps_history, 1000.0 / frametime)
 
+	if not _baked_settings and not settings.text.is_empty() and not settings.text.begins_with("Loading"):
+		_baked_settings = true
+		_bake_settings_text()
+
 	# Display work is throttled: every queue_redraw, label text/modulate assignment
 	# and history scan costs canvas updates that used to run every frame and pushed
 	# a 16 ms frame across the 16.7 ms vsync boundary (62.5 -> 31.7 fps measured).
@@ -511,6 +527,38 @@ func _process(_delta: float) -> void:
 			frame_time.text += " (" + vsync_string + ")"
 
 	frame_number.text = "Frame: " + str(Engine.get_frames_drawn())
+
+
+func _bake_settings_text() -> void:
+	# One-shot render of the project settings dump. The SubViewport updates only when
+	# asked to, so the text is rasterized once and then blitted as one quad.
+	if _settings_viewport != null:
+		_settings_viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
+		return
+	var text_size := settings.get_combined_minimum_size()
+	if text_size.x <= 1.0 or text_size.y <= 1.0:
+		return
+	var viewport := SubViewport.new()
+	viewport.transparent_bg = true
+	viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
+	viewport.size = Vector2i(ceili(text_size.x), ceili(text_size.y))
+	add_child(viewport)
+	var holder := Control.new()
+	viewport.add_child(holder)
+	var parent := settings.get_parent()
+	parent.remove_child(settings)
+	holder.add_child(settings)
+	settings.position = Vector2.ZERO
+	settings.visible = true
+	var rect := TextureRect.new()
+	rect.texture = viewport.get_texture()
+	rect.custom_minimum_size = text_size
+	rect.stretch_mode = TextureRect.STRETCH_SCALE
+	rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	rect.visible = style == Style.VISIBLE_DETAILED
+	parent.add_child(rect)
+	_settings_viewport = viewport
+	_settings_rect = rect
 
 
 func _process_lightweight() -> void:

@@ -168,6 +168,12 @@ public static class LifecycleAndPerformancePatches
             var vfxMode = GetVfxWarmupMode();
             if (!string.Equals(vfxMode, "off", StringComparison.OrdinalIgnoreCase))
                 await AndroidStartupLoadingScreen.WarmupCriticalScenesAsync(loadingScreen, vfxMode, IsVfxTreeWarmupEnabled(), GetVfxTreeWarmupFrames(), IsVfxWarmupRetainCacheEnabled(), GetVfxTreeWarmupScope());
+            // Room backgrounds are the largest fill in a combat frame and were never warmed: the first room
+            // of a session paid ~1.7 s of GPU first use in one frame. Runs behind the loading screen.
+            await CombatBackgroundWarmup.RunAsync(loadingScreen ?? owner);
+            // First-room JIT: the shipped hot-path list covers a few dozen methods, the rest compiled in the
+            // middle of the first fights (31 frames, 5.1 s measured). Bounded and spread over frames.
+            await CombatCodeJitWarmup.RunAsync(loadingScreen ?? owner);
             if (RenderWarmupPatches.IsEnabled)
                 await RenderWarmupPatches.RunStartupAsync(owner ?? loadingScreen);
             if (IsGameplayAssetPreloadEnabled() || IsLearnedWarmListEnabled())
@@ -443,54 +449,19 @@ public static class LifecycleAndPerformancePatches
         using var phase = EnterPreloadPhase("startup-common-main-menu");
         PreloadManager.Cache.UnloadMissedCacheAssets();
         var assetPaths = CollectCommonAndMainMenuAssetPaths();
-        PatchHelper.Log($"Android common/main-menu preload begin: {assetPaths.Count:N0} resources.");
+        PatchHelper.Log($"Android common/main-menu preload begin: {assetPaths.Count:N0} resources (threaded).");
         if (IsPreloadDebugEnabled())
             LogAssetPathSummary("common/main-menu collection", assetPaths);
         loadingScreen?.SetStatus("Optimizing startup...", $"Preparing {assetPaths.Count:N0} resources", 0.05f);
-        int loaded = 0;
-        int cachedBefore = 0;
-        int loadedNow = 0;
-        int nullLoads = 0;
-        int failed = 0;
-        ulong started = Time.GetTicksMsec();
-        foreach (string path in assetPaths)
-        {
-            try
-            {
-                if (PreloadManager.Cache.ContainsKey(path))
-                {
-                    cachedBefore++;
-                }
-                else
-                {
-                    Resource resource = ResourceLoader.Load<Resource>(path, null, ResourceLoader.CacheMode.Reuse);
-                    if (resource != null)
-                    {
-                        PreloadManager.Cache.SetAsset(path, resource);
-                        loadedNow++;
-                    }
-                    else
-                    {
-                        nullLoads++;
-                        PatchHelper.Log($"Android preload returned null: {path}");
-                    }
-                }
-            }
-            catch (Exception exception)
-            {
-                failed++;
-                PatchHelper.Log($"Android preload skipped {path}: {exception.Message}");
-            }
-            loaded++;
-            if ((loaded % 8) == 0)
-            {
-                float progress = assetPaths.Count == 0 ? 1f : 0.05f + (0.9f * loaded / assetPaths.Count);
-                loadingScreen?.SetStatus("Optimizing startup...", $"Preloading {loaded:N0}/{assetPaths.Count:N0}: {GetResourceDisplayName(path)}", progress);
-                await WaitForFramesAsync(1);
-            }
-        }
-        loadingScreen?.SetStatus("Optimizing startup...", $"Preloaded {loaded:N0}/{assetPaths.Count:N0} resources", 0.98f);
-        PatchHelper.Log($"Android common/main-menu preload complete: visited={loaded:N0}/{assetPaths.Count:N0} loaded_now={loadedNow:N0} cached_before={cachedBefore:N0} null={nullLoads:N0} failed={failed:N0} elapsed={Time.GetTicksMsec() - started:N0}ms.");
+        ThreadedAssetPreloader.Result result = await ThreadedAssetPreloader.LoadAsync(
+            assetPaths,
+            (visited, path) => loadingScreen?.SetStatus(
+                "Optimizing startup...",
+                $"Preloading {visited:N0}/{assetPaths.Count:N0}: {GetResourceDisplayName(path)}",
+                assetPaths.Count == 0 ? 1f : 0.05f + (0.9f * visited / assetPaths.Count)),
+            () => WaitForFramesAsync(1));
+        loadingScreen?.SetStatus("Optimizing startup...", $"Preloaded {result.Visited:N0}/{assetPaths.Count:N0} resources", 0.98f);
+        PatchHelper.Log($"Android common/main-menu preload complete: visited={result.Visited:N0}/{assetPaths.Count:N0} loaded_now={result.LoadedNow:N0} cached_before={result.CachedBefore:N0} null={result.NullLoads:N0} failed={result.Failed:N0} paused_frames={result.PausedFrames:N0} elapsed={result.ElapsedMs:N0}ms.");
         if (IsPreloadDebugEnabled())
             LogResourceStats("common/main-menu serialized preload detailed");
     }
@@ -573,55 +544,15 @@ public static class LifecycleAndPerformancePatches
 
     private static async Task LoadAndCacheAssetsAsync(IReadOnlyList<string> assetPaths, AndroidStartupLoadingScreen loadingScreen, string title, float progressStart, float progressEnd)
     {
-        int loaded = 0;
-        int cachedBefore = 0;
-        int loadedNow = 0;
-        int nullLoads = 0;
-        int failed = 0;
-        ulong started = Time.GetTicksMsec();
-        for (int i = 0; i < assetPaths.Count; i++)
-        {
-            string path = assetPaths[i];
-            try
-            {
-                if (PreloadManager.Cache.ContainsKey(path))
-                {
-                    cachedBefore++;
-                }
-                else
-                {
-                    Resource resource = ResourceLoader.Load<Resource>(path, null, ResourceLoader.CacheMode.Reuse);
-                    if (resource != null)
-                    {
-                        PreloadManager.Cache.SetAsset(path, resource);
-                        loadedNow++;
-                    }
-                    else
-                    {
-                        nullLoads++;
-                        if (nullLoads <= 20)
-                            PatchHelper.Log($"Android warm cache returned null: {path}");
-                    }
-                }
-            }
-            catch (Exception exception)
-            {
-                failed++;
-                if (failed <= 30)
-                    PatchHelper.Log($"Android warm cache skipped {path}: {exception.Message}");
-            }
-
-            loaded++;
-            if ((loaded % 8) == 0)
-            {
-                float progress = assetPaths.Count == 0 ? progressEnd : progressStart + ((progressEnd - progressStart) * loaded / assetPaths.Count);
-                loadingScreen?.SetStatus(title, $"{loaded:N0}/{assetPaths.Count:N0}: {GetResourceDisplayName(path)}", progress);
-                await WaitForFramesAsync(1);
-            }
-        }
-
-        loadingScreen?.SetStatus(title, $"Preloaded {loaded:N0}/{assetPaths.Count:N0} gameplay resources", progressEnd);
-        PatchHelper.Log($"Android gameplay warm cache preload complete: visited={loaded:N0}/{assetPaths.Count:N0} loaded_now={loadedNow:N0} cached_before={cachedBefore:N0} null={nullLoads:N0} failed={failed:N0} elapsed={Time.GetTicksMsec() - started:N0}ms.");
+        ThreadedAssetPreloader.Result result = await ThreadedAssetPreloader.LoadAsync(
+            assetPaths,
+            (visited, path) => loadingScreen?.SetStatus(
+                title,
+                $"{visited:N0}/{assetPaths.Count:N0}: {GetResourceDisplayName(path)}",
+                assetPaths.Count == 0 ? progressEnd : progressStart + ((progressEnd - progressStart) * visited / assetPaths.Count)),
+            () => WaitForFramesAsync(1));
+        loadingScreen?.SetStatus(title, $"Preloaded {result.Visited:N0}/{assetPaths.Count:N0} gameplay resources", progressEnd);
+        PatchHelper.Log($"Android gameplay warm cache preload complete: visited={result.Visited:N0}/{assetPaths.Count:N0} loaded_now={result.LoadedNow:N0} cached_before={result.CachedBefore:N0} null={result.NullLoads:N0} failed={result.Failed:N0} paused_frames={result.PausedFrames:N0} elapsed={result.ElapsedMs:N0}ms.");
     }
 
     private static IEnumerable<string> GetStaticGameplayWarmPaths()
@@ -1309,6 +1240,9 @@ public static class LifecycleAndPerformancePatches
             PatchHelper.Log($"Resource stats failed ({context}): {exception.Message}");
         }
     }
+
+    /// <summary>True once the deferred startup preload has finished (or was skipped). Diagnostics read this.</summary>
+    public static bool IsStartupPreloadCompleted => _startupPreloadCompleted;
 
     private static void MarkStartupPreloadCompleted(string reason)
     {

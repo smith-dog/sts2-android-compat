@@ -66,7 +66,12 @@ namespace STS2Mobile.DevTools;
 public static class CombatAblationProbe
 {
     private const string AblateKey = "preload_diag_combat_ablate";
-    private const double BlockMs = 6000.0;
+    // Block length is a setting because the shipped 6 s block cannot finish inside one unattended fight
+    // (a human-paced bot fight lasts ~30 s, the ladder needs 90-130 s), so the ladder never produced data.
+    // preload_diag_combat_ablate_block_ms shortens the block; the plan is re-seeded per room so successive
+    // rooms cover the knobs the previous one ran out of time for.
+    private static double BlockMs => Math.Max(500.0, AndroidSettingsBridge.GetInt("preload_diag_combat_ablate_block_ms", 6000));
+    private static int _roomSequence;
     private const double RestoreGapMs = 700.0;
     private const double WaitForAnchorsMaxSec = 180.0;
     private const int BlocksPerKnob = 2;
@@ -198,6 +203,7 @@ public static class CombatAblationProbe
     private static async System.Threading.Tasks.Task RunRoomAsync(Node room)
     {
         _running = true;
+        _roomSequence++;
         try
         {
             _tree = room.GetTree();
@@ -237,7 +243,7 @@ public static class CombatAblationProbe
             knobs = BuildKnobs();
             knobs.RemoveAll(knob => knob.Matches.Count == 0);
             PatchHelper.Log($"[VfxAblate] start room={room.GetType().Name} filter={_filter} " +
-                            $"knobs={knobs.Count} block_ms={BlockMs:F0} seed={PlanSeed} spine_knob={_spineKnobAllowed} lean={_lean}");
+                            $"knobs={knobs.Count} block_ms={BlockMs:F0} seed={PlanSeed + _roomSequence} room_seq={_roomSequence} spine_knob={_spineKnobAllowed} lean={_lean}");
             foreach (Knob knob in knobs)
                 PatchHelper.Log($"[VfxAblate] plan knob={knob.Name} kind={knob.Kind} matches={knob.Matches.Count} " +
                                 $"nodes={DescribeNodes(knob.Matches)}");
@@ -570,7 +576,7 @@ public static class CombatAblationProbe
         for (int k = 0; k < knobs; k++)
             for (int repeat = 0; repeat < BlocksPerKnob; repeat++)
                 indices.Add(k);
-        var random = new Random(PlanSeed);
+        var random = new Random(PlanSeed + _roomSequence);
         for (int i = indices.Count - 1; i > 0; i--)
         {
             int j = random.Next(i + 1);

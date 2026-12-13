@@ -173,6 +173,10 @@ public static class ModEntry
             CombatAnimationWarmupPatches.Apply(_harmony);
             CombatWarmupRevealGatePatches.Apply(_harmony);
             CombatGcLatencyPatches.Apply(_harmony);
+            GcCollectPolicy.Apply(_harmony);
+            IdleOverlayCullingPatches.Apply();
+            CombatBackgroundMerge.Apply(_harmony);
+            CombatFxBake.Apply(_harmony);
             CombatVfxPoolPatches.Apply(_harmony);
             RuntimeAssetLoadingPatches.Apply(_harmony);
             SpineSkeletonDataSafetyPatches.Apply(_harmony);
@@ -201,6 +205,17 @@ public static class ModEntry
         // aborted the process), so the centipede's 29-49 ms bill has to be attributed where it happens.
         // Stays off unless preload_diag_combat_ablate is set.
         ApplyPatchGroup("Combat ablation ladder probe", () => STS2Mobile.DevTools.CombatAblationProbe.Apply(_harmony));
+        // TASK-107: whole-session frame/scene-load auditor and the opt-in AutoSlay trigger that
+        // gives it unattended room transitions. Both are read-only for the game and stay off unless
+        // their perf_audit_* settings keys are set.
+        ApplyPatchGroup("Perf audit recorder", () => STS2Mobile.DevTools.PerfAuditPatches.Apply(_harmony));
+        ApplyPatchGroup("Perf audit autoslay trigger", () => STS2Mobile.DevTools.AutoSlayTrigger.Apply(_harmony));
+        // Fourth separate unit: the ladder above cannot reach background/floor/HUD, which is where the
+        // remaining ~15 ms of a ~21 ms combat frame has to be. This one hides full-screen layers one at a
+        // time (and all at once) and prices them with the same GPU ruler. Stays off unless
+        // preload_diag_layer_probe is set.
+        ApplyPatchGroup("Full-screen layer probe", () => STS2Mobile.DevTools.FullScreenLayerProbe.Apply(_harmony));
+        ApplyPatchGroup("Combat background dump", () => STS2Mobile.DevTools.CombatBackgroundDump.Apply(_harmony));
 #else
         // AndroidFrameTimeRecorderPatches (FrameDiag window/stall logging) is
         // diagnostics-only and stays unregistered in normal builds. Build the

@@ -75,11 +75,30 @@ public partial class AndroidStartupLoadingScreen : Control
         return EnsureScreenIsVisibleAsync();
     }
 
+    /// <summary>
+    /// The startup screen is freed by several paths (deferred preload finally, startup warmup, the game's own
+    /// transition). A status write that lands after the labels are gone used to abort the whole preload with
+    /// ObjectDisposedException, so every write goes through this guard.
+    /// </summary>
+    private static void TrySetLabel(Label label, string text)
+    {
+        if (label == null || !GodotObject.IsInstanceValid(label))
+            return;
+        try
+        {
+            label.Text = text;
+        }
+        catch (Exception exception)
+        {
+            PatchHelper.Log($"Startup screen label write skipped: {exception.GetType().Name}");
+        }
+    }
+
     public void SetStatus(string title, string details, float progress)
     {
         EnsureUiBuilt();
-        _titleLabel.Text = title;
-        _detailsLabel.Text = details;
+        TrySetLabel(_titleLabel, title);
+        TrySetLabel(_detailsLabel, details);
         UpdateOverallProgress(progress);
     }
 
@@ -95,15 +114,15 @@ public partial class AndroidStartupLoadingScreen : Control
         UpdateSessionProgress(session);
         if (prewarmCombatCode)
         {
-            _titleLabel.Text = "Optimizing combat code...";
-            _detailsLabel.Text = "Preparing first attack hot paths";
+            TrySetLabel(_titleLabel, "Optimizing combat code...");
+            TrySetLabel(_detailsLabel, "Preparing first attack hot paths");
             UpdateOverallProgress(0.88f);
             PrewarmCombatHotPaths();
             await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
         }
         await WarmupCriticalScenesAsync(this, vfxMode);
-        _titleLabel.Text = "Startup optimization complete";
-        _detailsLabel.Text = "Launching main menu";
+        TrySetLabel(_titleLabel, "Startup optimization complete");
+        TrySetLabel(_detailsLabel, "Launching main menu");
         UpdateOverallProgress(1f);
         await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
     }
@@ -115,8 +134,8 @@ public partial class AndroidStartupLoadingScreen : Control
         BuildUi();
         ConfigureLabel(_titleLabel, 42, new Color(0.97f, 0.98f, 1f));
         ConfigureLabel(_detailsLabel, 22, new Color(0.77f, 0.84f, 0.95f));
-        _titleLabel.Text = "Optimizing startup...";
-        _detailsLabel.Text = "Preparing resource warmup";
+        TrySetLabel(_titleLabel, "Optimizing startup...");
+        TrySetLabel(_detailsLabel, "Preparing resource warmup");
         UpdateOverallProgress(0f);
         _uiBuilt = true;
     }
@@ -296,12 +315,22 @@ public partial class AndroidStartupLoadingScreen : Control
         PatchHelper.Log($"Android VFX warmup begin: mode={mode} scenes={warmupScenePaths.Length:N0} tree={treeWarmup} tree_scope={normalizedTreeWarmupScope} tree_eligible={treeEligible:N0} frames={treeWarmupFrames} retain_cache={retainCache} cached_before={cachedBefore:N0} shader_cache_before={shaderCacheBefore}.");
         for (int i = 0; i < warmupScenePaths.Length; i++)
         {
+            if (StartupPreloadRunGate.IsRunActive)
+            {
+                // Instantiating scenes and warming their pipelines on the main thread while a room is on
+                // screen is exactly what produced the 1.1-3.6 s frames in TASK-107. The run has its own
+                // asset path, so the remaining warmup is dropped rather than competing with gameplay.
+                PatchHelper.Log($"Android VFX warmup stopped early at {i:N0}/{warmupScenePaths.Length:N0}: a run is in progress.");
+                if (warmupRoot != null && GodotObject.IsInstanceValid(warmupRoot))
+                    warmupRoot.QueueFree();
+                return;
+            }
             string path = warmupScenePaths[i];
             float progress = 0.9f + (float)i / warmupScenePaths.Length * SceneWarmupWeight;
             if (loadingScreen != null)
             {
-                loadingScreen._titleLabel.Text = treeWarmup ? "Rendering combat effects..." : "Compiling combat effects...";
-                loadingScreen._detailsLabel.Text = $"{i + 1}/{warmupScenePaths.Length}: {GetSceneDisplayName(path)}";
+                TrySetLabel(loadingScreen._titleLabel, treeWarmup ? "Rendering combat effects..." : "Compiling combat effects...");
+                TrySetLabel(loadingScreen._detailsLabel, $"{i + 1}/{warmupScenePaths.Length}: {GetSceneDisplayName(path)}");
                 loadingScreen.UpdateOverallProgress(progress);
             }
 
@@ -313,7 +342,7 @@ public partial class AndroidStartupLoadingScreen : Control
                 {
                     skipped++;
                     if (loadingScreen != null)
-                        loadingScreen._detailsLabel.Text = $"Skipped: {GetSceneDisplayName(path)}";
+                        TrySetLabel(loadingScreen._detailsLabel, $"Skipped: {GetSceneDisplayName(path)}");
                     if (tree != null)
                         await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
                     else
@@ -630,23 +659,23 @@ public partial class AndroidStartupLoadingScreen : Control
     {
         if (session == null)
         {
-            _titleLabel.Text = "Preparing combat warmup...";
-            _detailsLabel.Text = "Preparing scene warmup";
+            TrySetLabel(_titleLabel, "Preparing combat warmup...");
+            TrySetLabel(_detailsLabel, "Preparing scene warmup");
             UpdateOverallProgress(0f);
             return;
         }
 
         LoadingSnapshot snapshot = LoadingSnapshot.From(session);
-        _titleLabel.Text = "Loading resources...";
+        TrySetLabel(_titleLabel, "Loading resources...");
         if (snapshot.TotalToLoad <= 0)
         {
-            _titleLabel.Text = "Preparing combat warmup...";
-            _detailsLabel.Text = session.IsCompleted ? "Bulk asset preload skipped" : "Preparing scene warmup";
+            TrySetLabel(_titleLabel, "Preparing combat warmup...");
+            TrySetLabel(_detailsLabel, session.IsCompleted ? "Bulk asset preload skipped" : "Preparing scene warmup");
             UpdateOverallProgress(session.IsCompleted ? 0.8f : 0f);
             return;
         }
         int percent = Mathf.RoundToInt(snapshot.Progress * 100f);
-        _detailsLabel.Text = $"{snapshot.LoadedCount:N0}/{snapshot.TotalToLoad:N0} resources ({percent}%)";
+        TrySetLabel(_detailsLabel, $"{snapshot.LoadedCount:N0}/{snapshot.TotalToLoad:N0} resources ({percent}%)");
         UpdateOverallProgress(snapshot.Progress * 0.8f);
     }
 
@@ -709,6 +738,8 @@ public partial class AndroidStartupLoadingScreen : Control
     private void UpdateOverallProgress(float progress)
     {
         if (_progressFrame == null || _progressFill == null)
+            return;
+        if (!GodotObject.IsInstanceValid(_progressFrame) || !GodotObject.IsInstanceValid(_progressFill))
             return;
         float clamped = Mathf.Clamp(progress, 0f, 1f);
         float width = Mathf.Max(_progressFrame.Size.X, _progressFrame.CustomMinimumSize.X);
